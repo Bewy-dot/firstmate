@@ -40,6 +40,8 @@
 # complete against the surviving report and holds without recreating task state.
 # `verify` is read-only and is called by scout teardown so teardown cannot erase a
 # source before this gate has succeeded.
+# Resolved holds remain valid after Done retention moves them into the configured
+# markdown archive; missing or invalid records still refuse completion.
 #
 # `resolve` requires every --routed-to task to exist and to be blocked by the hold.
 # It writes the captain decision and routed identities into the hold body, clears
@@ -118,6 +120,60 @@ task_show() {  # <id>
   tasks_axi show "$1" --full 2>/dev/null
 }
 
+# tasks-axi show only reads the active file, and prune writes dated Archived
+# blocks rather than Done sections. Normalize one checked archive record into a
+# temporary Done section for the same tasks-axi parser; never mutate history.
+# Active identities always win, even if their state is not durably resolved.
+archived_hold_show() (  # <id>
+  local id=$1 snapshot
+  snapshot=$(mktemp "${TMPDIR:-/tmp}/fm-decision-archive.XXXXXX") || return 1
+  trap 'rm -f "$snapshot"' EXIT
+  python3 - "$FM_HOME" "$id" > "$snapshot" <<'PYARCHIVE' || return 1
+import os, pathlib, re, sys, tomllib
+home = pathlib.Path(sys.argv[1])
+identity = sys.argv[2]
+
+def config(path):
+    return tomllib.loads(path.read_text()) if path.exists() else {}
+
+global_config = config(pathlib.Path.home() / '.tasks-axi/config.toml').get('markdown', {})
+local_config = config(home / '.tasks.toml').get('markdown', {})
+backlog = pathlib.Path(os.environ.get('TASKS_AXI_FILE', local_config.get(
+    'path', global_config.get('path', 'data/backlog.md'))))
+if not backlog.is_absolute():
+    backlog = home / backlog
+archive = pathlib.Path(local_config.get('archive', global_config.get(
+    'archive', str(backlog.parent / 'done-archive.md'))))
+if not archive.is_absolute():
+    archive = home / archive
+if not archive.is_file():
+    sys.exit(1)
+records = []
+section = False
+current = None
+for line in archive.read_text().splitlines():
+    if re.match(r'^##\s', line):
+        section = bool(re.match(r'^##\s+(?:Done\b|Archived\s+\d{4}-\d{2}-\d{2}\b)', line, re.I))
+        current = None
+    elif re.match(r'^- \[[^]]*\]', line):
+        current = None
+        match = re.match(r'^- \[([ xX])\] ([^ ]+) - ', line)
+        if match and match[2] == identity:
+            # Keep invalid/duplicate identities visible as a refusal, not as a
+            # reason to fall through to a different historical resolution.
+            if not section or match[1].lower() != 'x':
+                sys.exit(1)
+            current = [line]
+            records.append(current)
+    elif current is not None:
+        current.append(line)
+if len(records) != 1:
+    sys.exit(1)
+print('## Done\n' + '\n'.join(records[0]))
+PYARCHIVE
+  tasks_axi show "$id" --full --backend markdown --file "$snapshot" 2>/dev/null
+)
+
 show_field() {  # <show-output> <field>
   local output=$1 field=$2
   printf '%s\n' "$output" | sed -n "s/^  $field: //p" | head -1
@@ -194,7 +250,8 @@ verify_hold_resolved() {  # <hold-id>
 
 verify_hold_durable() {  # <hold-id>
   local id=$1 show state held kind hold_kind body
-  show=$(task_show "$id") || fail "captain decision $id is absent from $FM_HOME/data/backlog.md"
+  show=$(task_show "$id") || show=$(archived_hold_show "$id") \
+    || fail "captain decision $id is absent from the active backlog and resolved archive in $FM_HOME"
   state=$(show_field "$show" state)
   held=$(show_field "$show" held)
   kind=$(show_field "$show" kind)

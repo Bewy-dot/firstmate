@@ -600,3 +600,86 @@ test_asked_marker_and_board_lifecycle() {
 }
 
 test_asked_marker_and_board_lifecycle
+
+# Exercise the real resolve -> retention-prune -> completion path, including
+# homes whose archive location differs from the template default.
+test_resolved_hold_survives_done_retention() {
+  local home origin hold style archive before invalid
+  for style in retention retention-default done-section; do
+    home=$(make_home "archived-$style")
+    origin=sample-archived-review
+    write_origin_meta "$home" "$origin"
+    hold=$(run_decisions "$home" hold "$origin" route --title 'Choose route' \
+      --reason 'route pending' --repo sample) || fail 'archive fixture hold failed'
+    run_decisions "$home" complete "$origin" route >/dev/null || fail 'initial completion failed'
+    tasks_in "$home" add routed 'Apply route' --repo sample --blocked-by "$hold" >/dev/null
+    printf 'Choose north.\n' > "$home/answer.txt"
+    run_decisions "$home" resolve "$origin" route --decision-file "$home/answer.txt" \
+      --routed-to routed >/dev/null || fail 'archive fixture resolution failed'
+    run_decisions "$home" verify "$origin" >/dev/null || fail 'live Done verification failed'
+    mkdir -p "$home/history"
+    archive="$home/history/resolved decisions.md"
+    sed 's|data/done-archive.md|history/resolved decisions.md|' "$home/.tasks.toml" > "$home/config.tmp"
+    mv "$home/config.tmp" "$home/.tasks.toml"
+    if [ "$style" = retention-default ]; then
+      # Exercise the backend default beside the backlog, without an archive key.
+      sed '/^archive =/d' "$home/.tasks.toml" > "$home/config.tmp"
+      mv "$home/config.tmp" "$home/.tasks.toml"
+      archive="$home/data/done-archive.md"
+    fi
+    tasks_in "$home" prune --keep 0 >/dev/null || fail 'retention pruning failed'
+    assert_grep "## Archived " "$archive" 'pruning did not emit dated archive blocks'
+    if tasks_in "$home" show "$hold" --full >/dev/null 2>&1; then
+      fail 'pruned hold unexpectedly remains visible in active backlog'
+    fi
+    if [ "$style" = done-section ]; then
+      sed 's/^## Archived .*/## Done/' "$archive" > "$home/archive.tmp"
+      mv "$home/archive.tmp" "$archive"
+    fi
+    before=$(shasum -a 256 "$archive")
+    run_decisions "$home" complete "$origin" --none >/dev/null \
+      || fail "completion lost resolved hold in $style archive"
+    run_decisions "$home" verify "$origin" >/dev/null \
+      || fail "verification lost resolved hold in $style archive"
+    [ "$before" = "$(shasum -a 256 "$archive")" ] || fail 'completion mutated archive'
+
+    cp "$archive" "$home/valid-archive.md"
+    for invalid in unchecked wrong-kind missing-resolution duplicate; do
+      case "$invalid" in
+        unchecked) sed 's/^- \[x\]/- [ ]/' "$home/valid-archive.md" > "$archive" ;;
+        wrong-kind) sed 's/kind: captain/kind: ship/' "$home/valid-archive.md" > "$archive" ;;
+        missing-resolution) sed '/Resolution recorded by fm-decision-hold/d' "$home/valid-archive.md" > "$archive" ;;
+        duplicate) cat "$home/valid-archive.md" "$home/valid-archive.md" > "$archive" ;;
+      esac
+      if run_decisions "$home" complete "$origin" --none >/dev/null 2>&1; then
+        fail "completion accepted $invalid archive evidence"
+      fi
+      if run_decisions "$home" verify "$origin" >/dev/null 2>&1; then
+        fail "verification accepted $invalid archive evidence"
+      fi
+    done
+    cp "$home/valid-archive.md" "$archive"
+
+    # An unresolved active record must take precedence over stale archive evidence.
+    tasks_in "$home" add "$hold" 'Unresolved active choice' --kind captain --repo sample >/dev/null
+    if run_decisions "$home" complete "$origin" --none > "$home/active.out" 2> "$home/active.err"; then
+      fail 'archive evidence hid unresolved active decision'
+    fi
+    if run_decisions "$home" verify "$origin" > "$home/active.out" 2> "$home/active.err"; then
+      fail 'verification accepted unresolved active decision'
+    fi
+    assert_grep 'neither actively held nor durably resolved' "$home/active.err" 'wrong active refusal'
+    tasks_in "$home" rm "$hold" >/dev/null
+    rm "$archive"
+    if run_decisions "$home" complete "$origin" --none > "$home/missing.out" 2> "$home/missing.err"; then
+      fail 'completion accepted hold missing everywhere'
+    fi
+    if run_decisions "$home" verify "$origin" > "$home/missing.out" 2> "$home/missing.err"; then
+      fail 'verification accepted hold missing everywhere'
+    fi
+    assert_grep 'absent' "$home/missing.err" 'missing hold must fail explicitly'
+  done
+  pass 'resolved archived holds survive retention while unresolved active and absent holds fail closed'
+}
+
+test_resolved_hold_survives_done_retention
