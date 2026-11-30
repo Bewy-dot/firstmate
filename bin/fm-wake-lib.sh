@@ -528,12 +528,21 @@ fm_wake_restore_queue() {
   fi
 }
 
+# Drain identity and retention: check payloads are distinct events, so retain
+# the first row per (kind, key, payload), in first-seen identity order.
+# Signal and stale payloads describe reconcilable status/pane state: keep the
+# latest row per (kind, key), at that identity's first-seen position.
+# Heartbeats are one global backstop: keep only the latest row across all keys.
 fm_wake_print_deduped() {
   local file=$1
   awk -F '\t' '
     NF >= 5 {
-      dedupe = $3 SUBSEP $4
-      if ($3 == "heartbeat") {
+      # Queue fields are tab-cleaned on append, so tuple boundaries are exact.
+      dedupe = $3 "\t" $4
+      if ($3 == "check") {
+        dedupe = dedupe "\t" $5
+        if (dedupe in seen) next
+      } else if ($3 == "heartbeat") {
         dedupe = "heartbeat"
       }
       if (!(dedupe in seen)) {
