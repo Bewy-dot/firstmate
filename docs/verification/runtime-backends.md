@@ -163,6 +163,30 @@ Valid cleanup removed only the exact task-bound target and left the control wind
 The metadata-only validation covers tmux, Herdr, Zellij, Orca, and cmux before backend dispatch.
 Claude, Codex, OpenCode, Pi, pi-signed, Grok, and Kimi share that backend cleanup boundary; their harness-specific hook files and token cleanup run only after it, so no harness needs a separate endpoint parser.
 
+### Automatic idle-worker cleanup
+
+Validated on 2026-11-30 on macOS with ShellCheck 0.11.0 and Herdr 0.9.5 protocol 22.
+The portable regression drives the watcher tick in fresh processes and real guarded teardown against landed, dirty, unpushed, and resumed-worker Git fixtures.
+The live regression routes every Herdr command through `bin/fm-herdr-lab.sh`, including teardown's runtime calls, and its cleanup verifies the unchanged default-session tripwire.
+
+```sh
+bin/fm-test-run.sh tests/fm-idle-sweep.test.sh
+bin/fm-test-run.sh tests/fm-idle-sweep-herdr-e2e.test.sh
+```
+
+Observed safety results:
+
+```text
+ok - 15 minute cadence survives fresh watcher processes
+ok - real guarded teardown: landed work handled safely
+ok - real guarded teardown: dirty work handled safely
+ok - real guarded teardown: unpushed work handled safely
+ok - real guarded teardown: busy work handled safely
+ok - real guarded teardown: resumed work handled safely
+ok - real Herdr working vetoes stale semantic idle
+ok - real Herdr idle worker closed through guarded teardown
+```
+
 ## Herdr
 
 The compatibility floor is protocol 14.
