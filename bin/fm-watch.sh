@@ -70,6 +70,12 @@
 # bounds shell preflight and collection and kills groups when this watcher exits.
 # The board producer owns the cross-watcher, per-home collection lock.
 #
+# Automatic idle-worker cleanup uses guarded fm-teardown.sh (never --force).
+# FM_IDLE_SWEEP=off disables it; FM_IDLE_SWEEP_MINUTES sets confirmed idle age
+# (default 15 minutes). Attempts run at most every 15 minutes across restarts.
+# Refusals queue one supervisor wake per task per day; successes only log triage.
+# Unknown/busy endpoints, secondmates, and pending PR polls are never cleaned up.
+#
 # Slow checks run every registered check in a due sweep, with CHECK_TIMEOUT per check.
 # Each non-empty result is queued separately before one cadence update and wake.
 # The printed wake combines actionable results; each retains its own queue record.
@@ -101,6 +107,8 @@ mkdir -p "$STATE"
 . "$SCRIPT_DIR/fm-pending-reply-lib.sh"
 # shellcheck source=bin/fm-busy-lib.sh
 . "$SCRIPT_DIR/fm-busy-lib.sh"
+# shellcheck source=bin/fm-idle-sweep-lib.sh
+. "$SCRIPT_DIR/fm-idle-sweep-lib.sh"
 
 WATCH_LOCK="$STATE/.watch.lock"
 WATCH_PATH="$SCRIPT_DIR/fm-watch.sh"
@@ -494,6 +502,10 @@ idle_report_merged() {  # <task> <report-line>
 # episode is unchanged. Returns 1 when nothing was due, so the caller absorbs.
 idle_after_report_check() {  # <window> <task>
   local win=$1 task=$2 key report merged=0 episode since_file woken_file age limit why reason
+  # Automatic cleanup owns the next action for a confirmed idle candidate.
+  if [ "${FM_IDLE_SWEEP:-on}" != off ] && [ -f "$STATE/.idle-sweep-$task" ]; then
+    return 1
+  fi
   key=$(printf '%s' "$win" | tr ':/.' '___')
   since_file="$STATE/.idle-$key"
   woken_file="$STATE/.idle-woken-$key"
@@ -897,6 +909,8 @@ while :; do
   # Liveness beacon for fm-guard.sh: a fresh mtime here means a watcher is
   # alive. Supervision scripts warn when this goes stale with tasks in flight.
   touch "$STATE/.last-watcher-beat"
+
+  fm_idle_sweep_tick || exit 1
 
   # Parent-owned secondmate pending-reply reconciliation: resolve correlated
   # parent reports, observe backend busy/idle turn completion, send one recovery

@@ -52,6 +52,10 @@
 # leased home releases its durable treehouse lease so the pool slot is freed,
 # never left leased forever. If the treehouse return fails, teardown leaves the
 # leased home and state in place instead of hiding a still-held lease.
+# FM_TEARDOWN_IDLE_ONLY=1 is the watcher automatic-cleanup guard: require a
+# live, semantically idle ordinary worker before safety inspection and again
+# before destructive cleanup and endpoint closure. FM_TEARDOWN_IDLE_RECORD
+# binds that approval to the observed lifecycle record; any new turn refuses.
 # Usage: fm-teardown.sh <task-id> [--force]
 #   --force skips ordinary-task dirty and landed-work checks, skips scout report
 #   checks, and discards secondmate child work for kind=secondmate. Only use it
@@ -357,6 +361,27 @@ ORCA_PATH_MATCH_VERIFIED=0
 
 KIND=$(grep '^kind=' "$META" | cut -d= -f2- || true)
 [ -n "$KIND" ] || KIND=ship
+# Automatic cleanup must not convert a stale done report into kill authority.
+# shellcheck source=bin/fm-busy-lib.sh
+. "$SCRIPT_DIR/fm-busy-lib.sh"
+teardown_idle_guard() {
+  [ "${FM_TEARDOWN_IDLE_ONLY:-0}" = 1 ] || return 0
+  local verdict record native
+  case "$KIND" in ship|scout) ;; *) echo "REFUSED: automatic cleanup requires an ordinary worker" >&2; return 1 ;; esac
+  record=$(cat "$STATE/$ID.busy-state" 2>/dev/null || true)
+  if [ "$record" != "${FM_TEARDOWN_IDLE_RECORD:-}" ] \
+    || ! fm_backend_target_exists "$BACKEND" "$T" "fm-$ID" 2>/dev/null; then
+    echo "REFUSED: automatic cleanup endpoint or lifecycle changed for $ID" >&2
+    return 1
+  fi
+  native=$(fm_backend_busy_state "$BACKEND" "$T" 2>/dev/null || true)
+  verdict=$(fm_busy_classify_meta "$META" "$ID" "$STATE")
+  if [ "$native" = busy ] || [ "${verdict%% *}" != idle ]; then
+    echo "REFUSED: automatic cleanup requires confirmed idle for $ID ($verdict)" >&2
+    return 1
+  fi
+}
+teardown_idle_guard || exit 1
 MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 [ -n "$MODE" ] || MODE=no-mistakes
 PUBLIC_FOLLOWUP_HOME=$FM_HOME
@@ -1453,7 +1478,8 @@ FMEOF
 
 teardown_herdr_require_prerequisites() {  # <task-id>
   local task_id=$1 prerequisite
-  if ! fm_backend_source herdr; then
+  # Bash 3.2 exits on a missing dot-source even inside a guarded function.
+  if [ ! -r "$FM_BACKEND_LIB_DIR/backends/herdr.sh" ] || ! fm_backend_source herdr; then
     echo "error: herdr teardown prerequisites are unavailable for $task_id; nothing was changed - restore the adapter and rerun teardown" >&2
     return 1
   fi
@@ -1776,6 +1802,8 @@ if [ "$BACKEND" = herdr ]; then
   TEARDOWN_HERDR_PANE=$FM_BACKEND_HERDR_PANE
 fi
 
+teardown_idle_guard || exit 1
+
 # Best-effort: drop the local task branch so the shared repo does not accumulate refs.
 if [ "$BACKEND" = orca ] && [ "$KIND" != secondmate ]; then
   if [ "$ORCA_PATH_MATCH_VERIFIED" != 1 ]; then
@@ -1793,6 +1821,7 @@ if [ "$BACKEND" = orca ] && [ "$KIND" != secondmate ]; then
       "$WT/.opencode/plugins/fm-busy-state.js" \
       "$WT/.fm-grok-turnend" "$WT/.fm-kimi-turnend"
   fi
+  teardown_idle_guard || exit 1
   [ -z "$T_ORCA" ] || fm_backend_kill "$BACKEND" "$T" "$(meta_value "$META" zellij_tab_id)" "fm-$ID" 2>/dev/null || true
   fm_backend_remove_worktree "$BACKEND" "$ORCA_WORKTREE_ID"
 elif [ -d "$WT" ] && [ "$KIND" != secondmate ]; then
@@ -1840,6 +1869,7 @@ if [ "$BACKEND" = herdr ] \
   fi
 fi
 
+if [ "$BACKEND" != orca ]; then teardown_idle_guard || exit 1; fi
 if [ "$HERDR_PRESENTATION_RETIRE_CANDIDATE" = 1 ]; then
   # The presentation lock was acquired before the worktree return above; a
   # contended lock already refused this teardown while everything was intact.
