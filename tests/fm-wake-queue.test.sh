@@ -212,6 +212,40 @@ test_drain_dedupes_obvious_duplicates() {
   pass "drain collapses obvious duplicate heartbeat and signal records"
 }
 
+test_drain_preserves_distinct_check_payloads_in_order() {
+  local dir state out expected actual check_file
+  dir=$(make_case check-payloads)
+  state="$dir/state"
+  out="$dir/drain.out"
+  expected="$dir/expected.out"
+  actual="$dir/actual.out"
+  check_file="$state/reports.check.sh"
+  printf 'done: latest status event\n' > "$state/task.status"
+  append_wake "$state" check "$check_file" 'check: problem-report first' || fail "first check append failed"
+  append_wake "$state" signal task.status 'signal: old' || fail "first signal append failed"
+  append_wake "$state" check "$check_file" 'check: problem-report second' || fail "second check append failed"
+  append_wake "$state" check "$check_file" 'check: problem-report first' || fail "duplicate check append failed"
+  append_wake "$state" signal task.status 'signal: latest' || fail "latest signal append failed"
+  append_wake "$state" heartbeat first heartbeat || fail "first heartbeat append failed"
+  append_wake "$state" heartbeat second heartbeat || fail "second heartbeat append failed"
+  append_wake "$state" stale pane 'stale: old pane' || fail "first stale append failed"
+  append_wake "$state" stale pane 'stale: latest pane' || fail "latest stale append failed"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$out" || fail "check-payload drain failed"
+  awk -F '\t' 'NF == 5 { print $2 "\t" $3 "\t" $4 "\t" $5 }' "$out" > "$actual"
+  printf '%s\n' \
+    "$(printf '1\tcheck\t%s\tcheck: problem-report first' "$check_file")" \
+    "$(printf '5\tsignal\ttask.status\tsignal: latest')" \
+    "$(printf '3\tcheck\t%s\tcheck: problem-report second' "$check_file")" \
+    "$(printf '7\theartbeat\tsecond\theartbeat')" \
+    "$(printf '9\tstale\tpane\tstale: latest pane')" > "$expected"
+  diff -u "$expected" "$actual" || fail "check events were dropped, reordered, or replaced by duplicates"
+  [ "$(grep -c '^wake annotation:' "$out" || true)" -eq 1 ] || fail "repeated check keys changed the signal annotation manifest"
+  grep -F 'task.status: done: latest status event' "$out" >/dev/null || fail "signal annotation missing beside repeated check keys"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$actual" || fail "second check-payload drain failed"
+  [ ! -s "$actual" ] || fail "check records were not consumed exactly once"
+  pass "drain preserves distinct check payloads in first-seen order, collapses exact repeats, and retains snapshot semantics"
+}
+
 # The drain runs at the top of every wake-handling turn, so it also asserts
 # watcher liveness via fm-guard.sh: a lapsed re-arm chain then surfaces even on a
 # plain drain-and-handle turn that runs no other supervision script. It must warn
@@ -444,6 +478,7 @@ test_not_working_stale_enqueue_before_suppressor
 test_check_output_is_queued
 test_atomic_double_drain
 test_drain_dedupes_obvious_duplicates
+test_drain_preserves_distinct_check_payloads_in_order
 test_drain_asserts_watcher_liveness
 test_structural_signal_enrichment_preserves_raw_rows
 test_enrichment_caps_and_status_file_failures
