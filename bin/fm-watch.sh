@@ -69,6 +69,12 @@
 # Board ticks share one owned background refresh per watcher; the board guard
 # bounds shell preflight and collection and kills groups when this watcher exits.
 # The board producer owns the cross-watcher, per-home collection lock.
+#
+# Slow checks run every registered check in a due sweep, with CHECK_TIMEOUT per check.
+# Each non-empty result is queued separately before one cadence update and wake.
+# The printed wake combines actionable results; each retains its own queue record.
+# There is no total sweep cutoff: skipping the tail would reintroduce starvation.
+# Signal scanning resumes after the sweep, so its delay scales with the check count.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -918,6 +924,7 @@ while :; do
   # CHECK_INTERVAL, so most cycles skip this block and fall straight through.
   if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
     rejected_checks=
+    check_wake_reason=
     for c in "$STATE"/*.check.sh; do
       [ -e "$c" ] || continue
       is_pr_poll=0
@@ -970,17 +977,16 @@ while :; do
             triage_log "merged PR poll retirement deferred because its canonical snapshot changed for $id"
           fi
         fi
-        touch "$STATE/.last-check"
-        wake "$reason"
+        check_wake_reason="${check_wake_reason:+$check_wake_reason; }$reason"
       fi
     done
     if [ -n "$rejected_checks" ]; then
       reason="check: rejected unauthenticated state checks:$rejected_checks"
       fm_wake_append check unauthenticated-state-checks "$reason" || exit 1
-      touch "$STATE/.last-check"
-      wake "$reason"
+      check_wake_reason="${check_wake_reason:+$check_wake_reason; }$reason"
     fi
     touch "$STATE/.last-check"
+    [ -z "$check_wake_reason" ] || wake "$check_wake_reason"
   fi
 
   # On the first changed signal, linger one grace period and re-scan before
