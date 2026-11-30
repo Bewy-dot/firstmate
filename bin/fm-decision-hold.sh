@@ -40,6 +40,11 @@
 # complete against the surviving report and holds without recreating task state.
 # `verify` is read-only and is called by scout teardown so teardown cannot erase a
 # source before this gate has succeeded.
+# Resolved holds remain valid after Done retention moves them into the configured
+# markdown archive: completion, verification, exact `resolve` retries, and the
+# `hold` refusal to reuse a resolved identity all read it. The archive is read
+# only after the active backlog proves the identity absent; missing, unchecked,
+# duplicate, or misplaced archive records refuse with a specific diagnostic.
 #
 # `resolve` requires every --routed-to task to exist and to be blocked by the hold.
 # It writes the captain decision and routed identities into the hold body, clears
@@ -118,6 +123,197 @@ task_show() {  # <id>
   tasks_axi show "$1" --full 2>/dev/null
 }
 
+# Hold lookup shared by hold, resolve, complete, and verify. Active identities
+# always win, even when their state is not durably resolved. The configured done
+# archive is consulted only after tasks-axi proves the identity NOT_FOUND in the
+# active backlog, so an unreadable backlog or invalid config can never be
+# bypassed by older history. Sets HOLD_SHOW and HOLD_SOURCE (active|archive) on
+# success; otherwise sets HOLD_ERROR and returns 3 when absent everywhere or 1
+# for any other failure.
+hold_lookup() {  # <id>
+  local id=$1 output rc=0 detail
+  HOLD_SHOW='' HOLD_SOURCE='' HOLD_ERROR=''
+  output=$(tasks_axi show "$id" --full 2>/dev/null) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    HOLD_SHOW=$output HOLD_SOURCE=active
+    return 0
+  fi
+  if [ "$rc" -ne 1 ] || ! printf '%s\n' "$output" | grep -qx 'code: NOT_FOUND'; then
+    detail=$(printf '%s\n' "$output" | sed -n 's/^error: //p' | head -1)
+    HOLD_ERROR="active backlog lookup for $id failed (tasks-axi exit $rc)${detail:+: $detail}; archived history is not consulted until the active backlog is readable"
+    return 1
+  fi
+  archived_hold_lookup "$id"
+}
+
+# tasks-axi show only reads the active file, and prune writes dated Archived
+# blocks rather than Done sections. Normalize one checked archive record into a
+# temporary Done section for the same tasks-axi parser; never mutate history.
+# The archive path follows tasks-axi's own resolution of TASKS_AXI_FILE and the
+# project and user [markdown] path/archive keys, using its minimal config grammar.
+archived_hold_lookup() {  # <id>
+  local id=$1 scratch output rc=0 archive
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/fm-decision-archive.XXXXXX") \
+    || { HOLD_ERROR="could not create a temporary archive snapshot for $id"; return 1; }
+  python3 - "$FM_HOME" "$id" "$scratch/snapshot.md" > "$scratch/lookup.out" 2>&1 <<'PYARCHIVE' || rc=$?
+import os, re, sys
+
+home, identity, snapshot = sys.argv[1:4]
+
+
+class ConfigError(Exception):
+    pass
+
+
+def strip_comment(raw):
+    quote = None
+    for index, char in enumerate(raw):
+        if quote:
+            if char == quote:
+                quote = None
+            continue
+        if char in '"\'':
+            quote = char
+            continue
+        if char == '#':
+            return raw[:index]
+    return raw
+
+
+def parse_config(path):
+    try:
+        with open(path, encoding='utf-8') as handle:
+            source = handle.read()
+    except FileNotFoundError:
+        return {}
+    config = {}
+    table = 'root'
+    for raw in source.split('\n'):
+        line = strip_comment(raw).strip()
+        if not line:
+            continue
+        section = re.fullmatch(r'\[([^\]]+)\]', line)
+        if section:
+            table = 'markdown' if section.group(1).strip() == 'markdown' else 'unsupported'
+            continue
+        if table == 'unsupported':
+            continue
+        pair = re.fullmatch(r'([A-Za-z0-9_]+)\s*=\s*(.*)', line)
+        if not pair:
+            raise ConfigError('%s has an invalid config line: %s' % (path, raw.strip()))
+        key, value = pair.group(1), pair.group(2).strip()
+        if table != 'markdown' or key not in ('path', 'archive'):
+            continue
+        if len(value) < 2 or value[0] not in '"\'' or value[-1] != value[0]:
+            raise ConfigError('%s: markdown.%s must be a quoted string' % (path, key))
+        config[key] = value[1:-1]
+    return config
+
+
+def configured(value, source):
+    if value is not None and value.strip() == '':
+        raise ConfigError('%s must not be empty' % source)
+    return value
+
+
+def absolute(path):
+    return os.path.normpath(os.path.join(home, path))
+
+
+def resolve_archive():
+    user = parse_config(os.path.join(os.path.expanduser('~'), '.tasks-axi', 'config.toml'))
+    project = parse_config(os.path.join(home, '.tasks.toml'))
+    backlog = configured(os.environ.get('TASKS_AXI_FILE'), 'TASKS_AXI_FILE')
+    if backlog is None:
+        backlog = configured(project['path'] if 'path' in project else user.get('path'), 'markdown.path')
+    if not backlog:
+        backlog = 'backlog.md'
+        for candidate in ('backlog.md', 'data/backlog.md'):
+            if os.path.exists(absolute(candidate)):
+                backlog = candidate
+                break
+    archive = configured(project['archive'] if 'archive' in project else user.get('archive'), 'markdown.archive')
+    if archive:
+        return absolute(archive)
+    return os.path.join(os.path.dirname(absolute(backlog)), 'done-archive.md')
+
+
+try:
+    archive = resolve_archive()
+except (ConfigError, OSError, UnicodeError) as error:
+    print('cannot resolve the done archive for captain decision %s: %s' % (identity, error))
+    sys.exit(2)
+
+try:
+    with open(archive, encoding='utf-8') as handle:
+        lines = handle.read().split('\n')
+except FileNotFoundError:
+    print('captain decision %s is absent from the active backlog and the resolved archive %s' % (identity, archive))
+    sys.exit(3)
+except (OSError, UnicodeError) as error:
+    print('cannot read the resolved archive %s for captain decision %s: %s' % (archive, identity, error))
+    sys.exit(4)
+
+records, problems = [], []
+resolved_section = False
+current = None
+for number, raw in enumerate(lines, 1):
+    line = raw[:-1] if raw.endswith('\r') else raw
+    if re.match(r'##\s', line):
+        resolved_section = bool(re.match(r'##\s+(?:Done\b|Archived\s+\d{4}-\d{2}-\d{2}\b)', line, re.I))
+        current = None
+        continue
+    if re.match(r'- (?:\[[^\]]*\]|\*\*)', line):
+        current = None
+        bullet = re.match(r'- (\[[^\]]*\] |\*\*)' + re.escape(identity) + r'(?:\*\*)?(?: |$)', line)
+        if not bullet:
+            continue
+        if bullet.group(1) != '[x] ':
+            problems.append('line %d is not a checked Done record' % number)
+        elif not resolved_section:
+            problems.append('line %d is outside a Done or Archived section' % number)
+        else:
+            current = [line]
+            records.append((number, current))
+        continue
+    if current is not None:
+        current.append(line)
+
+if len(records) > 1:
+    problems.append('ambiguous: %d checked records at lines %s' % (
+        len(records), ', '.join(str(number) for number, _ in records)))
+if problems:
+    print('captain decision %s has invalid archived history in %s: %s; repair the archive by hand rather than reusing this identity' % (
+        identity, archive, '; '.join(problems)))
+    sys.exit(4)
+if not records:
+    print('captain decision %s is absent from the active backlog and the resolved archive %s' % (identity, archive))
+    sys.exit(3)
+with open(snapshot, 'w', encoding='utf-8') as handle:
+    handle.write('## Done\n' + '\n'.join(records[0][1]) + '\n')
+print(archive)
+PYARCHIVE
+  output=$(cat "$scratch/lookup.out")
+  if [ "$rc" -ne 0 ]; then
+    rm -rf "$scratch"
+    case "$rc" in
+      2|3|4) HOLD_ERROR=$output ;;
+      *) HOLD_ERROR="archive lookup for captain decision $id failed (exit $rc): $(printf '%s\n' "$output" | tail -1)" ;;
+    esac
+    [ "$rc" -eq 3 ] && return 3
+    return 1
+  fi
+  archive=$output
+  rc=0
+  output=$(tasks_axi show "$id" --full --backend markdown --file "$scratch/snapshot.md" 2>/dev/null) || rc=$?
+  rm -rf "$scratch"
+  if [ "$rc" -ne 0 ]; then
+    HOLD_ERROR="captain decision $id has an archived record in $archive that tasks-axi cannot parse: $(printf '%s\n' "$output" | sed -n 's/^error: //p' | head -1)"
+    return 1
+  fi
+  HOLD_SHOW=$output HOLD_SOURCE=archive
+}
+
 show_field() {  # <show-output> <field>
   local output=$1 field=$2
   printf '%s\n' "$output" | sed -n "s/^  $field: //p" | head -1
@@ -179,8 +375,11 @@ verify_hold_active() {  # <hold-id>
 }
 
 verify_hold_resolved() {  # <hold-id>
-  local id=$1 show state kind body
-  show=$(task_show "$id") || return 1
+  local id=$1 show state kind body rc=0
+  hold_lookup "$id" || rc=$?
+  [ "$rc" -ne 3 ] || return 1
+  [ "$rc" -eq 0 ] || fail "$HOLD_ERROR"
+  show=$HOLD_SHOW
   state=$(show_field "$show" state)
   kind=$(show_field "$show" kind)
   body=$(show_field "$show" body)
@@ -194,7 +393,8 @@ verify_hold_resolved() {  # <hold-id>
 
 verify_hold_durable() {  # <hold-id>
   local id=$1 show state held kind hold_kind body
-  show=$(task_show "$id") || fail "captain decision $id is absent from $FM_HOME/data/backlog.md"
+  hold_lookup "$id" || fail "$HOLD_ERROR"
+  show=$HOLD_SHOW
   state=$(show_field "$show" state)
   held=$(show_field "$show" held)
   kind=$(show_field "$show" kind)
@@ -237,7 +437,7 @@ command_id() {
 }
 
 command_hold() {
-  local origin=${1:-} key=${2:-} title='' reason='' repo='' id show state kind existing_title body
+  local origin=${1:-} key=${2:-} title='' reason='' repo='' id show state kind existing_title body lookup=0
   [ "$#" -ge 2 ] || { usage >&2; exit 2; }
   shift 2
   while [ "$#" -gt 0 ]; do
@@ -257,7 +457,10 @@ command_hold() {
   require_tasks_axi
   origin_exists_here "$origin" || fail "origin $origin is not owned by the active home $FM_HOME"
   id=$(hold_id "$origin" "$key")
-  if show=$(task_show "$id"); then
+  hold_lookup "$id" || lookup=$?
+  [ "$lookup" -eq 0 ] || [ "$lookup" -eq 3 ] || fail "$HOLD_ERROR"
+  if [ "$lookup" -eq 0 ]; then
+    show=$HOLD_SHOW
     state=$(show_field "$show" state)
     kind=$(show_field "$show" kind)
     existing_title=$(show_field "$show" title)
@@ -467,13 +670,14 @@ command_resolve() {
   require_tasks_axi
   id=$(hold_id "$origin" "$key")
   if verify_hold_resolved "$id"; then
-    hold_show=$(task_show "$id")
-    hold_body=$(show_field "$hold_show" body)
+    hold_body=$(show_field "$HOLD_SHOW" body)
     verify_resolution_identity "$id" "$hold_body" "$decision_digest" "$routed_csv"
     write_asked clear '' "$id"
     printf 'resolved: %s\n' "$id"
     return 0
   fi
+  [ "$HOLD_SOURCE" != archive ] \
+    || fail "captain decision $id is archived without a durable resolution record"
   verify_hold_active "$id"
   hold_show=$(task_show "$id")
   hold_body=$(show_field "$hold_show" body)
