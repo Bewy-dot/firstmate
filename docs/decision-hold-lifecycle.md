@@ -33,6 +33,16 @@ An exact retry can finish a partial routing operation, while a changed decision 
 A failed intermediate step leaves the hold open and preserves its asked marker.
 Successful closure or an exact verified resolution retry clears the marker.
 
+### Archived holds after Done retention
+
+Done retention can move a resolved hold out of the active backlog into the configured markdown done archive (`data/done-archive.md` by default; see [Backlog backend](configuration.md#backlog-backend-taskstoml--configbacklog-backend)).
+`complete`, `verify`, an exact `resolve` retry, and the `hold` refusal to reopen a resolved identity all keep treating that archived hold as resolved.
+Active backlog identities always win: the archive is read only after tasks-axi reports the identity absent from the active backlog, so an unreadable backlog or invalid config is never bypassed by older history.
+The archive path follows tasks-axi's own resolution of `TASKS_AXI_FILE` and the project and user `[markdown]` `path` and `archive` keys.
+Only one checked record inside a `## Done` or dated `## Archived` section counts; an unchecked, duplicate, or misplaced archived record refuses with a specific diagnostic and must be repaired by hand.
+An unresolved active hold still blocks completion, a hold absent from both the backlog and the archive still fails, and an archived hold without a durable resolution record cannot be resolved again.
+The archive is only read through a temporary snapshot and is never modified.
+
 ## Structured read surfaces
 
 `bin/fm-fleet-snapshot.sh` parses canonical tasks-axi `(hold: ...)` and `(hold-kind: captain)` metadata alongside existing backlog fields.
@@ -48,11 +58,13 @@ The projection remains read-only and does not inspect historical prose.
 Verification date: 2026-07-14.
 Additional quoted `blocked_by` regression verification date: 2026-07-17.
 Plural blocker-readiness and mixed-home projection verification date: 2026-07-22.
+Archived-hold Done-retention verification date: 2026-11-30.
 
 The focused end-to-end regression uses only synthetic `sample` identities and decision text.
 It begins with a completed investigation and visual review whose genuine unresolved choice exists only in the report.
 The initial Bearings snapshot correctly has no open decision, and the new teardown gate refuses to erase the source.
 A later regression covers tasks-axi's quoted multi-entry `blocked_by` output so `resolve` matches the first, middle, and last ids and rejects a genuinely absent id.
+A retention regression archives resolved holds through tasks-axi's own prune and proves `complete`, `verify`, and `hold` accept them, while unresolved active, absent, malformed archived, and unreadable-backlog cases still refuse.
 
 The final verification commands and their exact summarized outputs follow.
 
@@ -67,6 +79,8 @@ ok - resolved findings and decision-like prose do not create false holds
 ok - terminal single-owner stale status decisions do not block empty inventory
 ok - main-home and secondmate-home captain holds remain correctly routed
 ok - resolve matches first/middle/last in quoted blocked_by and rejects a genuinely absent id
+ok - asked holds retain question and first timestamp, surface on the board, and clear only after successful resolution
+ok - resolved archived holds survive retention while unresolved active and absent holds fail closed
 
 $ bash tests/fm-fleet-snapshot-view.test.sh
 ok - backlog normalization preserves strict roles and resolves every blocker compatibly
