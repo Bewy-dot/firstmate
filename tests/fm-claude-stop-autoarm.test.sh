@@ -232,7 +232,7 @@ test_inert_when_lock_held_by_other_harness() {
   "$FAKE_CLAUDE" -c 'sleep 60; :' &
   other=$!
   printf '%s\n' "$other" > "$dir/state/.lock"
-  out=$(printf '%s\n' '{"session_id":"s"}' | FM_HOME="$dir" "$FAKE_CLAUDE" -c '"$FM_HOME/bin/fm-claude-stop-autoarm.sh"' 2>&1); status=$?
+  out=$(printf '%s\n' '{"session_id":"s"}' | FM_HOME="$dir" "$FAKE_CLAUDE" -c '"$FM_HOME/bin/fm-claude-stop-autoarm.sh"; rc=$?; exit "$rc"' 2>&1); status=$?
   owner_after=$(cat "$dir/state/.lock")
   kill "$other" 2>/dev/null || true
   wait "$other" 2>/dev/null || true
@@ -241,6 +241,51 @@ test_inert_when_lock_held_by_other_harness() {
   [ ! -e "$dir/state/arm-ran" ] || fail "hook armed while another session owned the lock"
   [ ! -e "$dir/state/.claude-autoarm-epoch" ] || fail "hook wrote an epoch while another session owned the lock"
   pass "auto-arm: inert without arm, rewake, or lock replacement when another live harness owns the home"
+}
+
+# Bind via a Stop under a legacy PID-only owner, then move the conversation to
+# a disjoint live harness while the original client stays alive.
+test_live_conversation_process_move() {
+  local dir other out status owner_after moved_status binding
+  dir=$(make_primary_dir "$TMP_ROOT/moved-session")
+  : > "$dir/state/task.meta"
+  write_arm_fixture "$dir" actionable
+  FM_HOME="$dir" "$FAKE_CLAUDE" -c '
+    printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+    printf "%s\n" "{\"session_id\":\"sess-move\"}" | "$FM_HOME/bin/fm-claude-stop-autoarm.sh" >/dev/null 2>&1
+    : > "$FM_HOME/state/bound"
+    sleep 60; :
+  ' &
+  other=$!
+  for _ in $(seq 1 200); do
+    [ ! -e "$dir/state/bound" ] || break
+    sleep 0.05
+  done
+  assert_present "$dir/state/bound" "original client failed to bind before the process move"
+  rm -f "$dir/state/arm-ran"
+  out=$(printf '%s\n' '{"session_id":"sess-move"}' | FM_HOME="$dir" "$FAKE_CLAUDE" -c '"$FM_HOME/bin/fm-claude-stop-autoarm.sh"; rc=$?; exit "$rc"' 2>&1); status=$?
+  assert_present "$dir/state/arm-ran" "moved conversation did not arm"
+  moved_status=$status
+  binding=$(cat "$dir/state/.lock.claude-session")
+  rm -f "$dir/state/arm-ran"
+  out=$(printf '%s\n' '{"session_id":"different-session"}' | FM_HOME="$dir" "$FAKE_CLAUDE" -c '"$FM_HOME/bin/fm-claude-stop-autoarm.sh"; rc=$?; exit "$rc"' 2>&1); status=$?
+  expect_code 0 "$status" "a different live session must remain inert"
+  assert_absent "$dir/state/arm-ran" "different session armed using another conversation's binding"
+  [ "$(cat "$dir/state/.lock.claude-session")" = "$binding" ] || fail "different session changed the identity binding"
+  out=$(FM_HOME="$dir" "$FAKE_CLAUDE" -c '"$FM_HOME/bin/fm-lock.sh" --claude-session different-session; rc=$?; exit "$rc"' 2>&1); status=$?
+  expect_code 1 "$status" "guarded acquisition must refuse a different live conversation"
+  assert_contains "$out" 'another live firstmate session' "different session lost the acquisition refusal diagnostic"
+  printf '%s' "$binding" | jq '.pid_identity = "reused-pid"' > "$dir/state/.lock.claude-session"
+  out=$(printf '%s\n' '{"session_id":"sess-move"}' | FM_HOME="$dir" "$FAKE_CLAUDE" -c '"$FM_HOME/bin/fm-claude-stop-autoarm.sh"; rc=$?; exit "$rc"' 2>&1); status=$?
+  expect_code 0 "$status" "stale process identity must not authorise a resumed conversation"
+  assert_absent "$dir/state/arm-ran" "stale PID identity armed supervision"
+  printf '%s\n' "$binding" > "$dir/state/.lock.claude-session"
+  owner_after=$(cat "$dir/state/.lock")
+  kill "$other" 2>/dev/null || true
+  wait "$other" 2>/dev/null || true
+  expect_code 2 "$moved_status" "same conversation must arm after moving outside its live original client's ancestry"
+  [ "$owner_after" = "$other" ] || fail "recognising the same live conversation must preserve the lock PID"
+  pass "auto-arm: durable conversation identity survives a disjoint process move with the original client alive"
 }
 
 test_inert_when_afk() {
@@ -577,6 +622,7 @@ test_fm_lock_status_still_works_with_shared_lib() {
 
 test_inert_in_child_worktree
 test_inert_without_session_lock
+test_live_conversation_process_move
 test_reclaims_stale_session_lock_before_arming
 test_inert_when_lock_held_by_other_harness
 test_inert_when_afk

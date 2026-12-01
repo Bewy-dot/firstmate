@@ -146,6 +146,25 @@ Observed output:
 ok - Claude 2.1.219 (Claude Code) live E2E reclaimed a stale session lock through session start, completed two tokenless Stop-owned rewake cycles, and preserved the competing-live-owner boundary
 ```
 
+The Claude conversation-move path was verified on 2026-12-01 with Claude Code 2.1.333.
+The native SessionStart and Stop payloads supplied the same `session_id`; `CLAUDE_SESSION_ID` was unset, and only SessionStart supplied `CLAUDE_ENV_FILE`.
+The native SessionStart export reached a real Bash tool, and a separate real `--resume` process acquired the same conversation's lock and ran the Stop auto-arm while the original stream client and recorded lock owner remained alive.
+The portable counterparts in `tests/fm-claude-stop-autoarm.test.sh`, `tests/fm-turnend-guard.test.sh`, and `tests/fm-sessionstart-nudge.test.sh` cover mismatched conversations, stale process-identity bindings, read-only mismatch handling, and a frozen auto-arm epoch.
+
+```sh
+claude --version
+FM_CLAUDE_LIVE_E2E=1 tests/fm-claude-stop-autoarm-live-e2e.test.sh
+```
+
+```text
+2.1.333 (Claude Code)
+ok - Claude 2.1.333 (Claude Code) native SessionStart identity reached Bash; native Stop kept the same session_id across a disjoint resume with the original client alive and armed successfully
+ok - Claude 2.1.333 (Claude Code) live E2E reclaimed a stale session lock through session start, completed two tokenless Stop-owned rewake cycles, and preserved the competing-live-owner boundary
+```
+
+The changed identity path is Claude-specific and does not depend on the runtime backend: tmux, Herdr, cmux, zellij, and Orca continue to use the same home-scoped lock.
+The existing Codex, OpenCode, Pi, pi-signed, Grok, and Kimi integrations retain ancestry ownership and their existing turn-end behavior.
+
 Current entry points:
 
 ```sh

@@ -144,10 +144,11 @@ fm_harness_pid_alive() {
 # lock owner sits at an unknown depth in a contiguous Claude run - it is the
 # outermost pid when the hook fires inside the session's own nested worker chain,
 # and an inner pid when a harness-named daemon parents the session. A missing
-# lock, a malformed lock, a lock held by a harness outside this ancestry, or an
-# ancestry that cannot be resolved all fail closed.
+# lock, malformed lock, or unresolved ancestry fails closed. Claude alone may
+# also prove ownership with its verified hook session id and a matching durable
+# binding (fm_session_lock_claude_matches below).
 fm_session_lock_owned_by_self() {
-  local state=$1 lock_pid pids pid
+  local state=$1 session=${2:-} lock_pid pids pid
   lock_pid=$(cat "$state/.lock" 2>/dev/null || true)
   case "$lock_pid" in
     ''|*[!0-9]*) return 1 ;;
@@ -158,5 +159,38 @@ fm_session_lock_owned_by_self() {
   done <<EOF
 $pids
 EOF
-  return 1
+  [ -n "$session" ] || return 1
+  fm_session_lock_claude_matches "$state" "$session" "${pids%%$'\n'*}"
+}
+
+# Claude's Stop payload supplies session_id even when a resumed conversation
+# moves to a disjoint process tree. Bind it only through fm-lock.sh after proving
+# PID ownership. state/.lock.claude-session is JSON with string fields pid,
+# pid_identity (fm_pid_identity output), and session_id. It pins both the lock
+# PID and its kernel process identity,
+# so a stale binding or reused PID cannot authorise a different live session.
+# The caller supplies fm_pid_identity from fm-wake-lib.sh for this optional path.
+fm_claude_session_id_valid() {
+  case "${1:-}" in ''|*[!a-zA-Z0-9_-]*) return 1 ;; esac
+}
+
+fm_claude_pid() {
+  local comm args
+  comm=$(ps -o comm= -p "$1" 2>/dev/null) || return 1
+  args=$(ps -o args= -p "$1" 2>/dev/null) || return 1
+  fm_harness_process_matches "$comm" "$args" && [ "$FM_HARNESS_IS_CLAUDE" -eq 1 ]
+}
+
+fm_session_lock_claude_matches() {  # <state> <session-id> <current-harness-pid>
+  local state=$1 session=$2 current=$3 owner identity
+  fm_claude_session_id_valid "$session" || return 1
+  [ -f "$state/.lock" ] && [ ! -L "$state/.lock" ] || return 1
+  [ -f "$state/.lock.claude-session" ] && [ ! -L "$state/.lock.claude-session" ] || return 1
+  owner=$(cat "$state/.lock" 2>/dev/null) || return 1
+  case "$owner" in ''|*[!0-9]*) return 1 ;; esac
+  fm_claude_pid "$current" && fm_claude_pid "$owner" || return 1
+  identity=$(fm_pid_identity "$owner") || return 1
+  jq -e --arg pid "$owner" --arg identity "$identity" --arg session "$session" \
+    '.pid == $pid and .pid_identity == $identity and .session_id == $session' \
+    "$state/.lock.claude-session" >/dev/null 2>&1
 }

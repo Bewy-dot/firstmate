@@ -61,7 +61,8 @@ The first fresh exhausted-failure epoch preserves its handoff without consuming 
 When none of those proofs appears, it re-blocks up to `FM_CLAUDE_TURNEND_BLOCK_BUDGET` times (default 3, below Claude's 8-block override).
 In Claude mode, positive watcher recovery clears the block budget, failure notice, and attended alarm together under the existing budget lock before either hook reports ordinary recovery.
 The one loud attended fail-open is available only when the auto-arm has recorded an exhausted failure, its one notice is already consumed, the block budget is exhausted, and a final check finds neither a healthy watcher nor an automatic continuation.
-Each epoch identity is accounted at most once under the budget lock.
+Each epoch identity is observed at most once under the budget lock, but each actual blocked Stop advances the budget even if the auto-arm epoch remains unchanged.
+An unrecognised live session lock instead produces an attended identity-mismatch diagnostic and allows the Stop without changing fleet state; guarded recovery remains with `bin/fm-lock.sh`.
 Whenever both coordination locks are needed, positive auto-arm recovery and the terminal check acquire the auto-arm owner lock before the budget lock.
 After that alarm, the Stop auto-arm suppresses further exit-2 continuations until positive watcher recovery, so the final fail-open remains reachable.
 The alarm cannot repeat during that failure episode, and a later unhealthy stop blocks again.

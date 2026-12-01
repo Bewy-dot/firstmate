@@ -4,7 +4,11 @@
 # which lives as long as the firstmate session - unlike the transient subshell
 # PID of any one tool call, which is dead moments after it is written.
 # Usage: fm-lock.sh           acquire; exit 1 unless ownership is verified
+#        fm-lock.sh --claude-session <id>  bind a verified Claude hook identity
 #        fm-lock.sh status    print holder and liveness; always exits 0
+# Claude SessionStart carries FM_CLAUDE_SESSION_ID into Bash tools; Stop hooks
+# pass --claude-session explicitly. The binding format and matching predicate
+# are owned by fm-session-lock-lib.sh. Non-Claude harnesses retain PID ownership.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,6 +37,15 @@ if [ "${1:-}" = "status" ]; then
   exit 0
 fi
 
+SESSION_ID=${FM_CLAUDE_SESSION_ID:-}
+fm_claude_session_id_valid "$SESSION_ID" || SESSION_ID=
+if [ "${1:-}" = --claude-session ] && [ "$#" -eq 2 ]; then
+  SESSION_ID=$2
+  fm_claude_session_id_valid "$SESSION_ID" || exit 1
+elif [ "$#" -ne 0 ]; then
+  echo 'usage: fm-lock.sh [status | --claude-session <id>]' >&2
+  exit 1
+fi
 me=$(fm_harness_ancestry_pid) || { echo "error: cannot locate harness process in ancestry" >&2; exit 1; }
 probe=$(mktemp "$STATE/.lock-write.XXXXXX" 2>/dev/null) || {
   echo "error: cannot write session lock; operate read-only until resolved" >&2
@@ -67,8 +80,12 @@ if [ -e "$LOCK" ] || [ -L "$LOCK" ]; then
     exit 1
   }
   if [ "$old" != "$me" ] && fm_harness_pid_alive "$old"; then
-    echo "error: another live firstmate session holds the lock (pid $old); operate read-only until resolved" >&2
-    exit 1
+    if fm_session_lock_owned_by_self "$STATE" "$SESSION_ID"; then
+      me=$old
+    else
+      echo "error: another live firstmate session holds the lock (pid $old); operate read-only until resolved" >&2
+      exit 1
+    fi
   fi
 fi
 if ! { printf '%s\n' "$me" > "$LOCK"; } 2>/dev/null; then
@@ -82,6 +99,18 @@ written=$(cat "$LOCK" 2>/dev/null) || {
 if [ ! -f "$LOCK" ] || [ -L "$LOCK" ] || [ "$written" != "$me" ]; then
   echo "error: session lock ownership verification failed; operate read-only until resolved" >&2
   exit 1
+fi
+if [ -n "$SESSION_ID" ] && fm_claude_pid "$me"; then
+  identity=$(fm_pid_identity "$me") || exit 1
+  tmp="$STATE/.lock.claude-session.tmp.$$"
+  if ! jq -n --arg pid "$me" --arg identity "$identity" --arg session "$SESSION_ID" \
+    '{pid:$pid,pid_identity:$identity,session_id:$session}' > "$tmp" \
+    || ! mv -f "$tmp" "$STATE/.lock.claude-session"; then
+    rm -f "$tmp"
+    exit 1
+  fi
+elif [ "${old:-}" != "$me" ]; then
+  rm -f "$STATE/.lock.claude-session" || exit 1
 fi
 release_claim_lock
 echo "lock acquired: harness pid $me"

@@ -33,7 +33,12 @@ LIVE_OWNER_HOME="$LAB/live-owner-home"
 TRANSCRIPT="$LAB/claude.jsonl"
 CLAUDE_VERSION=$(claude --version)
 
+MOVE_PID=
 cleanup() {
+  if [ -n "$MOVE_PID" ]; then
+    kill "$MOVE_PID" 2>/dev/null || true
+    wait "$MOVE_PID" 2>/dev/null || true
+  fi
   rm -rf "$LAB"
 }
 trap cleanup EXIT
@@ -138,6 +143,74 @@ fi
 [ "$(sed -n 's/^.*outcome=\([a-z][a-z]*\) .*$/\1/p' "$HOME_DIR/state/.claude-autoarm-epoch" 2>/dev/null)" = rewake ] \
   || fail "auto-arm epoch ledger must record the rewake outcome"
 [ ! -e "$HOME_DIR/state/.claude-autoarm.lock" ] || fail "auto-arm owner lock was left behind"
+
+# Keep a real Claude print/stream session alive on an open input pipe after its
+# first result, then resume the SAME conversation in a disjoint real process.
+# This models the identity transition without driving Herdr lifecycle behavior.
+MOVE_PROJECT="$LAB/move-project"
+MOVE_HOME="$LAB/move-home"
+git clone -q "$ROOT" "$MOVE_PROJECT"
+cp -R "$ROOT/bin/." "$MOVE_PROJECT/bin/"
+cp "$ROOT/.claude/settings.json" "$MOVE_PROJECT/.claude/settings.json"
+mkdir -p "$MOVE_HOME/state"
+cat > "$MOVE_PROJECT/bin/native-probe.sh" <<'PROBE'
+#!/usr/bin/env bash
+cat > "$FM_HOME/state/native-$1.json"
+printf '%s\n' "${CLAUDE_SESSION_ID-unset}" > "$FM_HOME/state/native-$1.env"
+PROBE
+chmod +x "$MOVE_PROJECT/bin/native-probe.sh"
+cat > "$MOVE_PROJECT/.claude/settings.local.json" <<'JSON'
+{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\"$CLAUDE_PROJECT_DIR\"/bin/native-probe.sh Stop"}]}]}}
+JSON
+mkfifo "$LAB/move-input"
+exec 9<> "$LAB/move-input"
+(
+  cd "$MOVE_PROJECT" || exit 1
+  exec env FM_HOME="$MOVE_HOME" CLAUDECODE='' claude -p --input-format stream-json \
+    --output-format stream-json --verbose --setting-sources project,local \
+    --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools Bash \
+    --dangerously-skip-permissions --effort low \
+    --system-prompt 'Run the exact Bash command requested, then reply OK. Use no other tools.'
+) < "$LAB/move-input" > "$LAB/move-original.jsonl" 2>&1 &
+MOVE_PID=$!
+printf '%s\n' '{"type":"user","message":{"role":"user","content":"Run bin/fm-lock.sh with Bash, then reply OK."}}' >&9
+for _ in $(seq 1 600); do
+  grep -q '"type":"result"' "$LAB/move-original.jsonl" && break
+  kill -0 "$MOVE_PID" 2>/dev/null || fail "Claude $CLAUDE_VERSION: original stream process exited before idle"
+  sleep 0.1
+done
+grep -q '"type":"result"' "$LAB/move-original.jsonl" || fail "Claude $CLAUDE_VERSION: original stream produced no result"
+MOVE_SESSION=$(jq -r .session_id "$MOVE_HOME/state/.lock.claude-session")
+MOVE_OWNER=$(cat "$MOVE_HOME/state/.lock")
+[ -n "$MOVE_SESSION" ] && [ "$MOVE_SESSION" != null ] || fail "Claude $CLAUDE_VERSION: SessionStart identity did not reach fm-lock through Bash"
+kill -0 "$MOVE_OWNER" 2>/dev/null || fail "Claude $CLAUDE_VERSION: original lock owner is not alive"
+# With supervision needed, the resumed process must run the actual Stop auto-arm.
+# The arm closes the fixture need, letting the session stop without a rewake.
+: > "$MOVE_HOME/state/task.meta"
+cat > "$MOVE_PROJECT/bin/fm-watch-arm.sh" <<'ARM'
+#!/usr/bin/env bash
+: > "$FM_HOME/state/moved-arm-ran"
+rm -f "$FM_HOME/state/task.meta"
+ARM
+chmod +x "$MOVE_PROJECT/bin/fm-watch-arm.sh"
+(
+  cd "$MOVE_PROJECT" || exit 1
+  FM_HOME="$MOVE_HOME" CLAUDECODE='' claude -p --resume "$MOVE_SESSION" \
+    --output-format stream-json --verbose --setting-sources project,local \
+    --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools Bash \
+    --dangerously-skip-permissions --effort low 'Run bin/fm-lock.sh with Bash, then reply OK.'
+) > "$LAB/move-resumed.jsonl" 2>&1 || fail "Claude $CLAUDE_VERSION: resumed live conversation failed"
+[ "$(cat "$MOVE_HOME/state/.lock")" = "$MOVE_OWNER" ] || fail "Claude $CLAUDE_VERSION: resume replaced the live original lock PID"
+kill -0 "$MOVE_OWNER" 2>/dev/null || fail "Claude $CLAUDE_VERSION: old client died, so process-move test is vacuous"
+[ -e "$MOVE_HOME/state/moved-arm-ran" ] || fail "Claude $CLAUDE_VERSION: moved conversation never armed"
+[ "$(jq -r .session_id "$MOVE_HOME/state/native-Stop.json")" = "$MOVE_SESSION" ] || fail "Claude $CLAUDE_VERSION: native Stop conversation id changed on resume"
+! grep -q 'IDENTITY MISMATCH\|another live firstmate\|TURN WOULD END BLIND' "$LAB/move-resumed.jsonl" \
+  || fail "Claude $CLAUDE_VERSION: same-conversation resume was refused or blocked"
+kill "$MOVE_PID" 2>/dev/null || true
+wait "$MOVE_PID" 2>/dev/null || true
+MOVE_PID=
+exec 9>&-
+printf 'ok - Claude %s native SessionStart identity reached Bash; native Stop kept the same session_id across a disjoint resume with the original client alive and armed successfully\n' "$CLAUDE_VERSION"
 
 # Live-owner negative control: a separate supported-harness process owns a
 # second isolated home while another Stop hook fires from the same primary
