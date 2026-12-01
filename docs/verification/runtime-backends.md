@@ -611,3 +611,8 @@ The host-tool sequence was:
 Observed guarantee: a Desktop-owned thread can write Firstmate lifecycle files when the prompt provides an authorized absolute path, and create, send, read, and archive work at the Desktop host-tool layer.
 The missing guarantee remains a supported shell-callable bridge that lets Firstmate perform those operations against the same visible Desktop endpoint.
 App-server partial methods and raw socket experiments do not satisfy that bridge contract.
+
+## Claude conversation identity
+
+The 2026-12-01 Claude Code 2.1.333 SessionStart/Stop and concurrent-resume verification is recorded in [supervision verification](supervision.md#turn-end-guard).
+Refresh it with `FM_CLAUDE_LIVE_E2E=1 tests/fm-claude-stop-autoarm-live-e2e.test.sh`.

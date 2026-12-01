@@ -107,6 +107,7 @@ test_predicate_source_needs_supervision() {
 install_guard_scripts() {
   local dir=$1
   mkdir -p "$dir/bin"
+  cp "$ROOT/bin/fm-session-lock-lib.sh" "$dir/bin/fm-session-lock-lib.sh"
   cp "$ROOT/bin/fm-turnend-guard.sh" "$dir/bin/fm-turnend-guard.sh"
   cp "$ROOT/bin/fm-turnend-guard-grok.sh" "$dir/bin/fm-turnend-guard-grok.sh"
   cp "$ROOT/bin/fm-operational-input.sh" "$dir/bin/fm-operational-input.sh"
@@ -1416,6 +1417,44 @@ test_hook_claude_mode_budget_without_verified_failure_keeps_blocking() {
   pass "fm-turnend-guard --claude: budget exhaustion alone cannot permit a blind stop"
 }
 
+test_hook_claude_mode_identity_mismatch_stays_read_only() {
+  local dir pid out status before after
+  dir=$(make_primary_dir "$TMP_ROOT/hook-claude-identity-mismatch")
+  : > "$dir/state/task1.meta"
+  ln -s /bin/bash "$dir/claude"
+  "$dir/claude" -c 'sleep 30; :' &
+  pid=$!
+  printf '%s\n' "$pid" > "$dir/state/.lock"
+  seed_claude_budget "$dir" 1 11294
+  printf 'epoch=11294 owner_pid=999 outcome=rewake updated_at=1\n' > "$dir/state/.claude-autoarm-epoch"
+  before=$(find "$dir/state" -type f -exec shasum {} \; | sort)
+  out=$(FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=0 run_hook_claude "$dir" true); status=$?
+  after=$(find "$dir/state" -type f -exec shasum {} \; | sort)
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  expect_code 0 "$status" "unprovable live lock identity must not trap the conversation in blocked Stops"
+  assert_contains "$out" 'SUPERVISION IDENTITY MISMATCH' "identity mismatch must name the cause"
+  assert_contains "$out" 'bin/fm-session-start.sh' "identity mismatch must name the guarded recovery"
+  [ "$before" = "$after" ] || fail "lock-refused Stop mutated fleet state"
+  pass "fm-turnend-guard --claude: live identity mismatch ends the loop with a read-only attended diagnostic"
+}
+
+test_hook_claude_mode_frozen_epoch_exhausts_budget() {
+  local dir out status i count
+  dir=$(make_primary_dir "$TMP_ROOT/hook-claude-frozen-epoch")
+  : > "$dir/state/task1.meta"
+  seed_claude_failure "$dir"
+  seed_claude_budget "$dir" 1 3
+  for i in 2 3 4; do
+    out=$(FM_CLAUDE_AUTOARM_SYNC_WAIT_MS=0 run_hook_claude "$dir" true); status=$?
+    count=$(sed -n '2s/^count=//p' "$dir/state/.turnend-claude-blocks")
+    [ "$count" = "$i" ] || fail "frozen epoch pinned block budget: wanted $i, got $count"
+  done
+  expect_code 0 "$status" "frozen auto-arm epoch must reach attended fail-open"
+  assert_contains "$out" 'FIRSTMATE SUPERVISION IS GENUINELY DOWN' "frozen epoch omitted attended diagnostic"
+  pass "fm-turnend-guard --claude: repeated blocked Stops advance even with a frozen auto-arm epoch"
+}
+
 test_hook_claude_mode_verified_failure_alarm_is_loud_and_once() {
   local dir out out2 status status2
   dir=$(make_primary_dir "$TMP_ROOT/hook-claude-verified-alarm")
@@ -1595,6 +1634,8 @@ test_hook_claude_mode_recovery_contention_is_not_ordinary_allow
 test_hook_claude_mode_concurrent_recovery_resets_are_idempotent
 test_hook_claude_mode_stale_rewake_epoch_blocks
 test_hook_claude_mode_budget_without_verified_failure_keeps_blocking
+test_hook_claude_mode_identity_mismatch_stays_read_only
+test_hook_claude_mode_frozen_epoch_exhausts_budget
 test_hook_claude_mode_verified_failure_alarm_is_loud_and_once
 test_hook_claude_mode_fail_open_requires_notice_and_failure_epoch
 test_hook_claude_mode_away_mode_never_uses_stop_autoarm_fail_open

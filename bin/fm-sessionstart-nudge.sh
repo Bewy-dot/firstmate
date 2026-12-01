@@ -20,6 +20,19 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 fm_is_gate_agent "$FM_ROOT" && exit 0
 fm_primary_scope_matches "$FM_ROOT" "$STATE" || exit 0
 
+# Claude supplies the durable conversation id on hook stdin, and exposes an
+# environment file ONLY on SessionStart. Carry that id into subsequent Bash
+# tools so fm-lock.sh can bind it at acquisition, before the first Stop.
+# No fleet state is changed here; unsupported harnesses keep the existing path.
+if [ "${CLAUDECODE:-}" = 1 ] && [ -n "${CLAUDE_ENV_FILE:-}" ]; then
+  payload=$(cat 2>/dev/null || true)
+  session=$(printf '%s' "$payload" | jq -er '.session_id | select(type == "string")' 2>/dev/null || true)
+  case "$session" in
+    ''|*[!a-zA-Z0-9_-]*) : ;;
+    *) printf "export FM_CLAUDE_SESSION_ID='%s'\n" "$session" >> "$CLAUDE_ENV_FILE" 2>/dev/null || true ;;
+  esac
+fi
+
 lock_is_in_ancestry() {
   local lock_pid pid=$$ _
   [ -f "$STATE/.lock" ] || return 1

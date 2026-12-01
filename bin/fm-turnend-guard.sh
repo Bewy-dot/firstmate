@@ -134,6 +134,27 @@ OWNER_LOCK="$STATE/.claude-autoarm.lock"
 FAILURE_NOTICE="$STATE/.claude-autoarm-failure-notified"
 FAILURE_ALARM="$STATE/.claude-autoarm-failure-alarmed"
 SESSION_ID=$(printf '%s' "$PAYLOAD" | jq -r '.session_id // "unknown"' 2>/dev/null || printf 'unknown')
+# A hook outside the live lock-owning conversation cannot repair this home.
+# In particular a pre-upgrade PID-only lock cannot prove a process move. Allow
+# an attended stop with an explicit repair diagnostic, without writing even the
+# block ledger: a lock-refused session must remain read-only.
+if [ "$CLAUDE_MODE" -eq 1 ]; then
+  # shellcheck source=bin/fm-session-lock-lib.sh
+  . "$SCRIPT_DIR/fm-session-lock-lib.sh"
+  lock_pid=$(cat "$STATE/.lock" 2>/dev/null || true)
+  case "$lock_pid" in
+    ''|*[!0-9]*) : ;;
+    *)
+      if fm_harness_pid_alive "$lock_pid" && ! fm_session_lock_owned_by_self "$STATE" "$SESSION_ID"; then
+        fm_supervision_status "$STATE" "$GRACE"
+        [ "$FM_SUP_NEEDED" != false ] || exit 0
+        printf '%s\n' '{"systemMessage":"FIRSTMATE SUPERVISION IDENTITY MISMATCH: the Claude Stop auto-arm is inert because this process cannot prove ownership of the live session lock. This session remains read-only. Resume the original lock-owning client and end one turn to bind its conversation identity, or close that client and run bin/fm-session-start.sh to acquire the released lock; never edit state/.lock by hand. Keep the session attended until supervision recovers."}'
+        exit 0
+      fi
+      ;;
+  esac
+fi
+
 budget_reset() {
   [ "$CLAUDE_MODE" -eq 1 ] || return 0
   fm_lock_try_acquire "$BUDGET_LOCK" || return 0
@@ -188,8 +209,10 @@ fi
 # The Stop-owned auto-arm fires on the same Stop event. Give it a brief bounded
 # window to prove it owns recovery for this event epoch before consuming one of
 # Claude's bounded continuations.
+BUDGET_ACCOUNTED=0
 budget_account_current_epoch() {
   local current_epoch outcome old_session old_count old_epoch tmp initialized
+  local blocked=${1:-0}
   fm_lock_try_acquire "$BUDGET_LOCK" || return 1
   current_epoch=$(sed -n 's/^epoch=\([0-9][0-9]*\) .*/\1/p' "$STATE/.claude-autoarm-epoch" 2>/dev/null || true)
   outcome=$(sed -n 's/^.*outcome=\([a-z][a-z-]*\) .*$/\1/p' "$STATE/.claude-autoarm-epoch" 2>/dev/null || true)
@@ -204,7 +227,7 @@ budget_account_current_epoch() {
     esac
     if [ "$old_session" = "$SESSION_ID" ]; then
       COUNT=$old_count
-      if [ -n "$current_epoch" ] && [ "$old_epoch" = "$current_epoch" ]; then
+      if [ -n "$current_epoch" ] && [ "$old_epoch" = "$current_epoch" ] && { [ "$blocked" -eq 0 ] || [ "$BUDGET_ACCOUNTED" -eq 1 ]; }; then
         :
       else
         COUNT=$((COUNT + 1))
@@ -232,6 +255,7 @@ budget_account_current_epoch() {
     return 1
   fi
   rm -f "$tmp" 2>/dev/null || true
+  [ "$COUNT" -le "${old_count:-0}" ] || BUDGET_ACCOUNTED=1
   BUDGET_INITIALIZED_FAILURE=$initialized
   fm_lock_release "$BUDGET_LOCK"
   return 0
@@ -358,7 +382,7 @@ fi
 
 # The auto-arm genuinely failed to establish: consume the bounded re-block
 # budget before considering the verified one-time attended fail-open.
-budget_account_current_epoch || block_stop
+budget_account_current_epoch 1 || block_stop
 terminal_fail_open
 terminal_status=$?
 if [ "$terminal_status" -eq 0 ]; then

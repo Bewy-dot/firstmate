@@ -10,11 +10,12 @@
 #   - Scope: only a genuine primary checkout (plain checkout or validly marked
 #     secondmate home) with AGENTS.md, bin/, and the effective state dir - the
 #     exact fm-turnend-guard.sh scope. Child crew/scout worktrees stay inert.
-#   - Identity: only when THIS session's harness ancestor holds state/.lock.
+#   - Identity: this session must own state/.lock through harness ancestry or
+#     the durable Claude conversation binding in fm-session-lock-lib.sh.
 #     When an existing numeric owner fails the shared harness-liveness predicate,
 #     the hook delegates guarded recovery to bin/fm-lock.sh and then re-verifies
-#     ownership. A live owner, missing lock, malformed lock, or unresolved
-#     ancestry remains inert, so a competing session never arms or rewakes.
+#     ownership. An unrelated live owner, missing lock, malformed lock, or
+#     unresolved ancestry remains inert, so a competing session never arms or rewakes.
 #   - AFK: while state/.afk exists the away daemon owns the watcher and triage;
 #     this hook exits 0 and NEVER rewakes the primary (checked again at
 #     translation time so a mid-cycle AFK transition is honored).
@@ -79,9 +80,11 @@ esac
 # shellcheck source=bin/fm-session-lock-lib.sh
 . "$SCRIPT_DIR/fm-session-lock-lib.sh"
 
-# Consume the Stop payload once. The decisions below are state-based; the
-# payload is read so a slow writer can never wedge on a full pipe.
-cat >/dev/null 2>&1 || true
+# Consume the Stop payload once; only its validated native session_id may
+# extend ancestry ownership across a Claude process move.
+PAYLOAD=$(cat 2>/dev/null || true)
+SESSION_ID=$(printf '%s' "$PAYLOAD" | jq -er '.session_id | select(type == "string")' 2>/dev/null || true)
+fm_claude_session_id_valid "$SESSION_ID" || SESSION_ID=
 
 # --- scope: genuine primary checkout only -----------------------------------
 fm_primary_scope_matches "$FM_ROOT" "$STATE" || exit 0
@@ -93,7 +96,7 @@ fm_primary_scope_matches "$FM_ROOT" "$STATE" || exit 0
 # idle or away home remains byte-for-byte inert. Missing or malformed locks are
 # uncertainty rather than stale-owner evidence and remain inert.
 RECOVER_SESSION_LOCK=0
-if ! fm_session_lock_owned_by_self "$STATE"; then
+if ! fm_session_lock_owned_by_self "$STATE" "$SESSION_ID"; then
   LOCK_PID=$(cat "$STATE/.lock" 2>/dev/null || true)
   case "$LOCK_PID" in
     ''|*[!0-9]*) exit 0 ;;
@@ -111,13 +114,16 @@ need_supervision() {
 }
 need_supervision || exit 0
 
-# --- stale session-lock recovery ---------------------------------------------
-# Delegate the claim to fm-lock.sh so its live-owner refusal and write semantics
-# remain the single acquisition owner, then re-verify current-session identity
-# before touching any auto-arm state.
-if [ "$RECOVER_SESSION_LOCK" -eq 1 ]; then
+# --- session-lock binding and stale-owner recovery ---------------------------
+# fm-lock.sh alone publishes the conversation binding or reclaims a dead owner;
+# it preserves a matched live owner and refuses every unrelated live session.
+# Re-verify ownership before touching auto-arm state.
+if [ -n "$SESSION_ID" ]; then
+  "$SCRIPT_DIR/fm-lock.sh" --claude-session "$SESSION_ID" >/dev/null 2>&1 || exit 0
+  fm_session_lock_owned_by_self "$STATE" "$SESSION_ID" || exit 0
+elif [ "$RECOVER_SESSION_LOCK" -eq 1 ]; then
   "$SCRIPT_DIR/fm-lock.sh" >/dev/null 2>&1 || exit 0
-  fm_session_lock_owned_by_self "$STATE" || exit 0
+  fm_session_lock_owned_by_self "$STATE" "$SESSION_ID" || exit 0
 fi
 
 # --- single-flight owner claim ------------------------------------------------

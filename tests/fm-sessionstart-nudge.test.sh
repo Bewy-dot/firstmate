@@ -101,6 +101,19 @@ test_missing_state_is_silent() {
   pass "fm-sessionstart-nudge: a checkout without state is silent"
 }
 
+test_claude_exports_durable_identity_without_touching_fleet() {
+  local root="$TMP_ROOT/claude-identity" out
+  make_primary "$root"
+  out=$(printf '%s\n' '{"session_id":"claude-native-id"}' | CLAUDECODE=1 CLAUDE_ENV_FILE="$root/hook.env" run_nudge "$root")
+  [ "$out" = "$NUDGE_LINE" ] || fail "Claude identity export changed the native nudge"
+  [ "$(bash -c '. "$1"; printf "%s" "$FM_CLAUDE_SESSION_ID"' _ "$root/hook.env")" = claude-native-id ] \
+    || fail "Claude SessionStart identity did not reach the tool environment"
+  [ -z "$(ls -A "$root/state")" ] || fail "SessionStart identity export mutated fleet state before lock acquisition"
+  printf '%s\n' '{"session_id":"bad\nidentity"}' | CLAUDECODE=1 CLAUDE_ENV_FILE="$root/bad.env" run_nudge "$root" >/dev/null
+  [ ! -e "$root/bad.env" ] || fail "malformed Claude identity was exported"
+  pass "fm-sessionstart-nudge: Claude exports a safe durable identity without acquiring or changing the fleet lock"
+}
+
 test_owned_lock_is_silent() {
   local root="$TMP_ROOT/already-ran"
   make_primary "$root"
@@ -154,5 +167,6 @@ test_gate_common_dir_is_silent
 test_unmarked_linked_worktree_is_silent
 test_linked_secondmate_primary_nudges
 test_missing_state_is_silent
+test_claude_exports_durable_identity_without_touching_fleet
 test_owned_lock_is_silent
 test_opencode_plugin_delivers_exact_nudge_once
