@@ -80,6 +80,13 @@ OBSERVE_ONLY_TOOLS='taskoutput taskstop taskget tasklist cronlist bashoutput kil
 # widen by accident.
 PLAN_ONLY_TOOLS='taskcreate taskupdate'
 
+# Exact lowercase tool names released only in a home that has the operator-created
+# `config/allow-peer-messaging` file. Claude's SendMessage messages another
+# running local session (for example the navigator); it starts no agent, so the
+# per-home opt-in releases it without releasing any other delegation-shaped tool.
+# Exact-name match, like the two lists above.
+PEER_MESSAGING_TOOLS='sendmessage'
+
 TOOL=""
 TOOL_SET=0
 CLAUDE_MODE=0
@@ -104,6 +111,7 @@ delegation tools is legitimate.
 Exits 0 to allow and 2 to deny, naming the real crewmate dispatch path instead.
 With --agy, exits 0 on deny and emits a JSON decision object on stdout.
 Set FM_ALLOW_SUBAGENT=1 in the session environment to allow deliberately.
+A home with config/allow-peer-messaging additionally allows exactly SendMessage.
 Malformed transport fails open.
 EOF
 }
@@ -182,6 +190,15 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && 
 FM_ROOT=${FM_ROOT_OVERRIDE:-$(CDPATH='' cd -- "$SCRIPT_DIR/.." 2>/dev/null && pwd -P)} || exit 0
 FM_HOME=${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}
 STATE=${FM_STATE_OVERRIDE:-$FM_HOME/state}
+
+# Per-home peer-messaging opt-in: the file's presence releases only the exact
+# names in PEER_MESSAGING_TOOLS; every other delegation-shaped tool stays denied.
+CONFIG_DIR=${FM_CONFIG_OVERRIDE:-$FM_HOME/config}
+if [ -f "$CONFIG_DIR/allow-peer-messaging" ]; then
+  for allowed in $PEER_MESSAGING_TOOLS; do
+    [ "$NORMALIZED" != "$allowed" ] || exit 0
+  done
+fi
 
 # Scope to a genuine primary home, exactly as the session-start nudge and the
 # turn-end guard do. fm_primary_scope_matches accepts a plain checkout or a
