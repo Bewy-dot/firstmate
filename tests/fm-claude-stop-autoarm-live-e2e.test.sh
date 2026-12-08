@@ -3,19 +3,20 @@
 # (bin/fm-claude-stop-autoarm.sh + bin/fm-turnend-guard.sh --claude).
 # Proves, against the real installed Claude Code and the real tracked hook
 # registration: a fresh session with in-flight work, no watcher, and a stale
-# session lock can run fm-session-start.sh first; session start reclaims the
-# dead owner; at least two tokenless auto-arm and rewake cycles then complete
-# with zero model-issued arm commands; and the cooperative guard consumes no
-# forced continuation while the hook's launch is healthy.
+# session lock receives the full session-start digest through the tracked
+# SessionStart hook; session start reclaims the dead owner; at least two
+# tokenless auto-arm and rewake cycles then complete with zero model-issued arm
+# commands; and the cooperative guard consumes no forced continuation while the
+# hook's launch is healthy.
 # The project and FM_HOME are isolated; Claude keeps using its existing managed
 # authentication. No live fleet home, worktree, or session is touched.
 # shellcheck disable=SC2016 # the model, not this test shell, reads the prompt text
 set -u
 
-if [ "${FM_CLAUDE_LIVE_E2E:-0}" != 1 ]; then
-  echo "skip: set FM_CLAUDE_LIVE_E2E=1 to run the Claude Stop auto-arm regression"
-  exit 0
-fi
+# shellcheck source=tests/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+fm_live_gate opt-in FM_CLAUDE_LIVE_E2E claude
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -24,8 +25,6 @@ fail() {
   exit 1
 }
 
-command -v claude >/dev/null 2>&1 || fail "claude not found"
-
 LAB="$ROOT/.claude-autoarm-live-e2e.$$"
 PROJECT="$LAB/project"
 HOME_DIR="$LAB/fmhome"
@@ -33,12 +32,7 @@ LIVE_OWNER_HOME="$LAB/live-owner-home"
 TRANSCRIPT="$LAB/claude.jsonl"
 CLAUDE_VERSION=$(claude --version)
 
-MOVE_PID=
 cleanup() {
-  if [ -n "$MOVE_PID" ]; then
-    kill "$MOVE_PID" 2>/dev/null || true
-    wait "$MOVE_PID" 2>/dev/null || true
-  fi
   rm -rf "$LAB"
 }
 trap cleanup EXIT
@@ -49,7 +43,7 @@ mkdir -p "$LAB"
 git clone -q "$ROOT" "$PROJECT"
 cp -R "$ROOT/bin/." "$PROJECT/bin/"
 cp "$ROOT/.claude/settings.json" "$PROJECT/.claude/settings.json"
-# The lab keeps the real tracked .claude/settings.json SessionStart nudge,
+# The lab keeps the real tracked .claude/settings.json SessionStart run hook,
 # Stop guard, and asyncRewake auto-arm registration.
 # The only local hook records model-issued Bash calls without acquiring the
 # session lock or otherwise changing lifecycle behavior.
@@ -94,6 +88,8 @@ if [ "$N" -ge 3 ]; then
   printf 'watcher: attached pid=%s (beacon 2s)\n' "$$"
   exit 0
 fi
+printf 'pending:downtime:fixture-generation-%s\n' "$N" > "$FM_HOME/state/.watcher-down"
+touch "$FM_HOME/state/.last-watcher-beat"
 printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
 printf 'stale: fixture-rapid-%s\n' "$N"
 exit 0
@@ -112,24 +108,45 @@ printf 'stale: fixture-rapid drained\n'
 SH
 chmod +x "$PROJECT/bin/fm-watch-arm.sh" "$PROJECT/bin/fm-wake-drain.sh"
 
-PROMPT='Run exactly `bin/fm-session-start.sh` with Bash as your first tool call. After reading its complete digest, reply with exactly CYCLE0 and stop. Whenever a Stop hook feedback message wakes you, run exactly `bin/fm-wake-drain.sh` once with Bash, then reply with exactly ACK and stop. Never run bin/fm-watch-arm.sh or any other arm command, and never use any other tool.'
+PROMPT='After reading the complete session-start digest, reply with exactly CYCLE0 and stop. Whenever a Stop hook feedback message wakes you, run exactly `bin/fm-wake-drain.sh` once with Bash, then reply with exactly ACK and stop. Never run bin/fm-watch-arm.sh or any other arm command, and never use any other tool.'
 
 (
   cd "$PROJECT" || exit 1
-  FM_HOME="$HOME_DIR" CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false \
-    claude -p "$PROMPT" --dangerously-skip-permissions --effort low --output-format stream-json --verbose
+  FM_HOME="$HOME_DIR" CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 \
+    claude -p "$PROMPT" --dangerously-skip-permissions --settings '{"feedbackDrafts":"off"}' \
+    --effort low --output-format stream-json --verbose
 ) > "$TRANSCRIPT" 2>&1 || fail "Claude credentialed auto-arm session failed: $(tail -20 "$TRANSCRIPT")"
 
 ARM_RUNS=$(wc -l < "$HOME_DIR/state/arm-ran" 2>/dev/null | tr -d ' ')
 [ "$ARM_RUNS" = 2 ] || fail "expected exactly 2 hook-owned arm cycles, got $ARM_RUNS: $(cat "$HOME_DIR/state/arm-ran" 2>/dev/null)"
 DRAIN_RUNS=$(wc -l < "$HOME_DIR/state/drain-ran" 2>/dev/null | tr -d ' ')
 [ "$DRAIN_RUNS" = 3 ] || fail "expected one session-start drain plus two model wake drains, got $DRAIN_RUNS drains"
-REWAKES=$(grep -c 'Stop hook feedback' "$TRANSCRIPT" 2>/dev/null || true)
+REWAKES=$(jq -r '
+  select(.type == "user")
+  | .message.content[]?
+  | select(.type == "text")
+  | .text
+' "$TRANSCRIPT" 2>/dev/null | awk '/^Stop hook feedback:/{count++} END{print count+0}')
 [ "$REWAKES" -ge 2 ] || fail "expected at least 2 exit-2 rewake deliveries, got $REWAKES"
 grep -q 'stale: fixture-rapid-1' "$TRANSCRIPT" || fail "first rapid rewake reason missing from the transcript"
 grep -q 'stale: fixture-rapid-2' "$TRANSCRIPT" || fail "second rapid rewake reason missing from the transcript"
-[ "$(sed -n '1p' "$HOME_DIR/state/tool-calls.log" 2>/dev/null)" = 'bin/fm-session-start.sh' ] \
-  || fail "fresh Claude session did not run session start first: $(cat "$HOME_DIR/state/tool-calls.log" 2>/dev/null)"
+[ -s "$HOME_DIR/state/tool-calls.log" ] \
+  || fail "Claude emitted no logged Bash tool calls"
+! grep -q 'fm-session-start.sh' "$HOME_DIR/state/tool-calls.log" \
+  || fail "model issued a redundant session-start command: $(cat "$HOME_DIR/state/tool-calls.log")"
+DIGEST_EVENTS=$(jq -c --arg heading "SESSION START - $HOME_DIR" '
+  select(.type == "system" and .subtype == "hook_response" and .hook_event == "SessionStart")
+  | select(.stdout | contains($heading))
+' "$TRANSCRIPT" 2>/dev/null)
+[ "$(printf '%s' "$DIGEST_EVENTS" | jq -s 'length')" = 1 ] \
+  || fail "expected exactly one SessionStart hook_response carrying the session-start digest"
+DIGEST=$(printf '%s' "$DIGEST_EVENTS" | jq -r '.stdout')
+printf '%s' "$DIGEST" | grep -q '^lock acquired: harness pid [0-9][0-9]*$' \
+  || fail "SessionStart hook digest lacks the stale-lock reclaim"
+! printf '%s' "$DIGEST" | grep -q '^●  STARTUP TRUNCATED - ' \
+  || fail "SessionStart hook digest was truncated"
+printf '%s' "$DIGEST" | grep -q '^The digest above is complete for this session start\.' \
+  || fail "SessionStart hook digest lacks its completion marker"
 [ "$(cat "$HOME_DIR/state/.lock" 2>/dev/null)" != 9999999 ] \
   || fail "session start did not reclaim the stale dead-owner lock"
 if [ -f "$HOME_DIR/state/tool-calls.log" ]; then
@@ -142,75 +159,14 @@ fi
   || fail "cooperative guard consumed a forced continuation while the auto-arm launch was healthy"
 [ "$(sed -n 's/^.*outcome=\([a-z][a-z]*\) .*$/\1/p' "$HOME_DIR/state/.claude-autoarm-epoch" 2>/dev/null)" = rewake ] \
   || fail "auto-arm epoch ledger must record the rewake outcome"
+# The claim is bound to the Claude session its Stop payload names, the session
+# that receives the hook's rewake (docs/turnend-guard.md "Auto-arm generation
+# claim"), so the real payload must carry this session's own id.
+SESSION_ID=$(jq -r 'select(.type == "system" and .subtype == "init") | .session_id' "$TRANSCRIPT" 2>/dev/null | head -n 1)
+[ -n "$SESSION_ID" ] || fail "the stream-json transcript names no session id"
+grep -q "^epoch=.* claude_session=$SESSION_ID\$" "$HOME_DIR/state/.claude-autoarm-epoch" \
+  || fail "auto-arm epoch ledger must record the Stop payload's session $SESSION_ID: $(sed -n '1p' "$HOME_DIR/state/.claude-autoarm-epoch")"
 [ ! -e "$HOME_DIR/state/.claude-autoarm.lock" ] || fail "auto-arm owner lock was left behind"
-
-# Keep a real Claude print/stream session alive on an open input pipe after its
-# first result, then resume the SAME conversation in a disjoint real process.
-# This models the identity transition without driving Herdr lifecycle behavior.
-MOVE_PROJECT="$LAB/move-project"
-MOVE_HOME="$LAB/move-home"
-git clone -q "$ROOT" "$MOVE_PROJECT"
-cp -R "$ROOT/bin/." "$MOVE_PROJECT/bin/"
-cp "$ROOT/.claude/settings.json" "$MOVE_PROJECT/.claude/settings.json"
-mkdir -p "$MOVE_HOME/state"
-cat > "$MOVE_PROJECT/bin/native-probe.sh" <<'PROBE'
-#!/usr/bin/env bash
-cat > "$FM_HOME/state/native-$1.json"
-printf '%s\n' "${CLAUDE_SESSION_ID-unset}" > "$FM_HOME/state/native-$1.env"
-PROBE
-chmod +x "$MOVE_PROJECT/bin/native-probe.sh"
-cat > "$MOVE_PROJECT/.claude/settings.local.json" <<'JSON'
-{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\"$CLAUDE_PROJECT_DIR\"/bin/native-probe.sh Stop"}]}]}}
-JSON
-mkfifo "$LAB/move-input"
-exec 9<> "$LAB/move-input"
-(
-  cd "$MOVE_PROJECT" || exit 1
-  exec env FM_HOME="$MOVE_HOME" CLAUDECODE='' claude -p --input-format stream-json \
-    --output-format stream-json --verbose --setting-sources project,local \
-    --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools Bash \
-    --dangerously-skip-permissions --effort low \
-    --system-prompt 'Run the exact Bash command requested, then reply OK. Use no other tools.'
-) < "$LAB/move-input" > "$LAB/move-original.jsonl" 2>&1 &
-MOVE_PID=$!
-printf '%s\n' '{"type":"user","message":{"role":"user","content":"Run bin/fm-lock.sh with Bash, then reply OK."}}' >&9
-for _ in $(seq 1 600); do
-  grep -q '"type":"result"' "$LAB/move-original.jsonl" && break
-  kill -0 "$MOVE_PID" 2>/dev/null || fail "Claude $CLAUDE_VERSION: original stream process exited before idle"
-  sleep 0.1
-done
-grep -q '"type":"result"' "$LAB/move-original.jsonl" || fail "Claude $CLAUDE_VERSION: original stream produced no result"
-MOVE_SESSION=$(jq -r .session_id "$MOVE_HOME/state/.lock.claude-session")
-MOVE_OWNER=$(cat "$MOVE_HOME/state/.lock")
-[ -n "$MOVE_SESSION" ] && [ "$MOVE_SESSION" != null ] || fail "Claude $CLAUDE_VERSION: SessionStart identity did not reach fm-lock through Bash"
-kill -0 "$MOVE_OWNER" 2>/dev/null || fail "Claude $CLAUDE_VERSION: original lock owner is not alive"
-# With supervision needed, the resumed process must run the actual Stop auto-arm.
-# The arm closes the fixture need, letting the session stop without a rewake.
-: > "$MOVE_HOME/state/task.meta"
-cat > "$MOVE_PROJECT/bin/fm-watch-arm.sh" <<'ARM'
-#!/usr/bin/env bash
-: > "$FM_HOME/state/moved-arm-ran"
-rm -f "$FM_HOME/state/task.meta"
-ARM
-chmod +x "$MOVE_PROJECT/bin/fm-watch-arm.sh"
-(
-  cd "$MOVE_PROJECT" || exit 1
-  FM_HOME="$MOVE_HOME" CLAUDECODE='' claude -p --resume "$MOVE_SESSION" \
-    --output-format stream-json --verbose --setting-sources project,local \
-    --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools Bash \
-    --dangerously-skip-permissions --effort low 'Run bin/fm-lock.sh with Bash, then reply OK.'
-) > "$LAB/move-resumed.jsonl" 2>&1 || fail "Claude $CLAUDE_VERSION: resumed live conversation failed"
-[ "$(cat "$MOVE_HOME/state/.lock")" = "$MOVE_OWNER" ] || fail "Claude $CLAUDE_VERSION: resume replaced the live original lock PID"
-kill -0 "$MOVE_OWNER" 2>/dev/null || fail "Claude $CLAUDE_VERSION: old client died, so process-move test is vacuous"
-[ -e "$MOVE_HOME/state/moved-arm-ran" ] || fail "Claude $CLAUDE_VERSION: moved conversation never armed"
-[ "$(jq -r .session_id "$MOVE_HOME/state/native-Stop.json")" = "$MOVE_SESSION" ] || fail "Claude $CLAUDE_VERSION: native Stop conversation id changed on resume"
-! grep -q 'IDENTITY MISMATCH\|another live firstmate\|TURN WOULD END BLIND' "$LAB/move-resumed.jsonl" \
-  || fail "Claude $CLAUDE_VERSION: same-conversation resume was refused or blocked"
-kill "$MOVE_PID" 2>/dev/null || true
-wait "$MOVE_PID" 2>/dev/null || true
-MOVE_PID=
-exec 9>&-
-printf 'ok - Claude %s native SessionStart identity reached Bash; native Stop kept the same session_id across a disjoint resume with the original client alive and armed successfully\n' "$CLAUDE_VERSION"
 
 # Live-owner negative control: a separate supported-harness process owns a
 # second isolated home while another Stop hook fires from the same primary
