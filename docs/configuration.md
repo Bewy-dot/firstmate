@@ -100,6 +100,13 @@ Issues opened by someone else keep the maintainer-only filter.
 Remove the file to turn the extra wakes off.
 Comment text is untrusted input for triage.
 
+## Peer messaging (config/allow-peer-messaging)
+
+Creating an empty `config/allow-peer-messaging` file in the owning home lets the primary use Claude's `SendMessage` tool to message other local sessions, such as a navigator session.
+It allows only that exact tool name and does not allow spawning agents: every other delegation-shaped tool stays denied, and a home with no file behaves exactly as before.
+The file is local and gitignored, `FM_CONFIG_OVERRIDE` overrides where it is read, and [`docs/subagent-guard.md`](subagent-guard.md) owns the guard's classification contract.
+Remove the file to deny `SendMessage` again.
+
 ## Operational home layout and state
 
 This section is the single owner of the top-level operational-home layout.

@@ -179,6 +179,22 @@ test_escape_hatch_allows_deliberate_use() {
   pass "the single documented escape hatch releases the guard only on the exact opt-in value"
 }
 
+test_peer_messaging_opt_in_releases_only_sendmessage() {
+  local config="$TMP_ROOT/config" tool rc
+  mkdir -p "$config"
+  rm -f "$config/allow-peer-messaging"
+  expect_deny "peer messaging without opt-in" SendMessage
+  : > "$config/allow-peer-messaging"
+  expect_allow "peer messaging with opt-in" SendMessage FM_CONFIG_OVERRIDE="$config"
+  for tool in Agent Task Workflow RemoteTrigger CronCreate EnterWorktree SendMessageAgent; do
+    rc=0
+    run_tool "$tool" FM_CONFIG_OVERRIDE="$config" || rc=$?
+    [ "$rc" -eq 2 ] || fail "$tool must stay denied with the peer-messaging opt-in, got exit $rc"
+  done
+  rm -f "$config/allow-peer-messaging"
+  pass "config/allow-peer-messaging releases exactly SendMessage and no other delegation tool"
+}
+
 test_task_worktree_and_non_firstmate_repo_are_inert() {
   local child="$TMP_ROOT/child" plain="$TMP_ROOT/plain" rc=0
   git -C "$PRIMARY" config user.name fixture
@@ -284,6 +300,7 @@ test_plan_only_exclusion_is_exact_name
 test_guard_never_classifies_mcp_tools
 test_deny_message_defers_to_intake_classification
 test_escape_hatch_allows_deliberate_use
+test_peer_messaging_opt_in_releases_only_sendmessage
 test_task_worktree_and_non_firstmate_repo_are_inert
 test_secondmate_home_is_in_scope
 test_stdin_transports_and_output_shapes
