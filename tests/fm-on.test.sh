@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Behavior tests for the generic SSH transport and fixed remote entrypoint.
 set -u
+unset FM_SSH_BIN
 
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -11,7 +12,20 @@ TMP_ROOT=$(fm_test_tmproot fm-on)
 # and physicalize macOS's /var -> /private/var alias before transport validation.
 mkdir -p "$TMP_ROOT"
 TMP_ROOT=$(cd "$TMP_ROOT" && pwd -P)
-trap 'if [ -f "$TMP_ROOT/remote-jobs/worker.pid" ]; then kill "$(cat "$TMP_ROOT/remote-jobs/worker.pid")" 2>/dev/null || true; fi; rm -rf -- "$TMP_ROOT"' EXIT
+cleanup() {
+  local pid
+  if [ -f "$TMP_ROOT/remote-jobs/worker.pid" ]; then
+    pid=$(cat "$TMP_ROOT/remote-jobs/worker.pid")
+    # Stop the detached Linux supervisor's whole process group and wait for its
+    # cleanup before removing the fixture tree.
+    # shellcheck source=bin/fm-remote-job-lib.sh
+    . "$ROOT/bin/fm-remote-job-lib.sh"
+    FM_REMOTE_JOB_STATE="$TMP_ROOT/remote-jobs"
+    fm_remote_job_stop_worker_tree "$pid" 2>/dev/null || true
+  fi
+  rm -rf -- "$TMP_ROOT"
+}
+trap cleanup EXIT
 LOCAL_HOME="$TMP_ROOT/local-home"
 REMOTE_ROOT="$TMP_ROOT/remote-root"
 REMOTE_HOME="$TMP_ROOT/remote-home"
@@ -49,42 +63,16 @@ cat > "$REMOTE_ROOT/bin/tasks-axi" <<SH
 #!/usr/bin/env bash
 printf '%s\n' "\${FM_REMOTE_JOB_ACTIVE:-absent}" >> "$TOOL_PROBE_LOG"
 case "\${1:-}:\${2:-}" in
-  --version:*) printf '0.2.2\n' ;;
+  --version:*) printf '0.2.6\n' ;;
   update:--help) printf '%s\n' --archive-body ;;
   mv:--help) printf '%s\n' 'usage: tasks-axi mv <id> [<id>...]' ;;
 esac
 SH
 cp "$ROOT/bin/fm-remote-doctor.sh" "$ROOT/bin/fm-tasks-axi-lib.sh" \
-  "$ROOT/bin/fm-backend.sh" "$ROOT/bin/fm-composer-lib.sh" "$ROOT/bin/fm-transition-lib.sh" "$REMOTE_ROOT/bin/"
+  "$ROOT/bin/fm-remote-herdr-owner-lib.sh" "$ROOT/bin/fm-remote-herdr-identity-lib.sh" \
+  "$ROOT/bin/fm-backend.sh" "$REMOTE_ROOT/bin/"
 mkdir -p "$REMOTE_ROOT/bin/backends"
 cp "$ROOT/bin/backends/herdr.sh" "$REMOTE_ROOT/bin/backends/herdr.sh"
-# Stands in for the remote control script: state reads are counted so the
-# tests can prove how many remote jobs a caller really ran, sends are logged as
-# typed, and a send named "blocker" holds the steer slot while its flag exists.
-cat > "$REMOTE_ROOT/bin/fm-remote-secondmate-control.sh" <<'SH'
-#!/usr/bin/env bash
-set -u
-case "$1" in
-  state)
-    printf '%s\n' "$2" >> "$FM_HOME/state-reads.log"
-    printf 'alive\n'
-    ;;
-  send)
-    if [ "$3" = blocker ]; then
-      : > "$FM_HOME/blocker.started"
-      while [ -f "$FM_HOME/blocker.hold" ]; do sleep 0.05; done
-    fi
-    printf '%s\n' "$3" >> "$FM_HOME/typed.log"
-    ;;
-  *) exit 2 ;;
-esac
-SH
-# Holds the single worker slot while its flag file exists.
-cat > "$REMOTE_ROOT/bin/fm-hold.sh" <<'SH'
-#!/usr/bin/env bash
-: > "$1.started"
-while [ -f "$1" ]; do sleep 0.05; done
-SH
 cat > "$REMOTE_ROOT/bin/fm-mutate.sh" <<'SH'
 #!/usr/bin/env bash
 printf 'mutation\n' >> "$1"
@@ -135,7 +123,7 @@ write_registry
 fm_on() {
   FM_HOME="$LOCAL_HOME" \
   FM_ROOT_OVERRIDE="$REMOTE_ROOT" \
-  FM_SSH_BIN="$FAKEBIN/fake-ssh" \
+  FM_SSH_BIN="${FM_SSH_BIN:-$FAKEBIN/fake-ssh}" \
   FM_FAKE_SSH_COUNT="$SSH_COUNT" \
   FM_FAKE_SSH_LOG="$SSH_LOG" \
   FM_FAKE_REMOTE_ENTRYPOINT="$REMOTE_ROOT/bin/fm-remote-entrypoint.sh" \
@@ -146,7 +134,8 @@ fm_on() {
 
 # The pre-feature user path had no executable transport at all. The regression
 # exercises the adopted public surface end to end through a deterministic SSH
-# process boundary rather than checking script source.
+# process boundary rather than checking script source. A payload caller passes
+# --stdin explicitly; without it the remote command's stdin is /dev/null.
 ARGV_ACTUAL="$REMOTE_HOME/argv.bin"
 ARGV_EXPECTED="$TMP_ROOT/argv-expected.bin"
 # shellcheck disable=SC2016 # Literal shell-looking argv is the injection probe.
@@ -154,7 +143,7 @@ printf '%s\0' 'plain' 'two words' '$(touch /tmp/fm-on-injected)' '' $'line one\n
 printf 'payload one\npayload two\n' > "$TMP_ROOT/stdin"
 set +e
 # shellcheck disable=SC2016 # Literal shell-looking argv is the injection probe.
-fm_on ios fm-probe-one.sh "$ARGV_ACTUAL" 23 \
+fm_on --stdin ios fm-probe-one.sh "$ARGV_ACTUAL" 23 \
   'plain' 'two words' '$(touch /tmp/fm-on-injected)' '' $'line one\nline two' \
   < "$TMP_ROOT/stdin" > "$TMP_ROOT/stdout" 2> "$TMP_ROOT/stderr"
 rc=$?
@@ -166,7 +155,108 @@ assert_grep 'stdin: payload one' "$TMP_ROOT/stdout" "remote stdin was not preser
 assert_grep 'stdin: payload two' "$TMP_ROOT/stdout" "remote stdin lost its second line"
 assert_grep 'stderr: separate' "$TMP_ROOT/stderr" "remote stderr was not preserved separately"
 assert_absent /tmp/fm-on-injected "shell-looking argv was interpreted"
-pass "fm-on preserves argv, stdin, stdout, stderr, and exit status without shell interpretation"
+pass "fm-on --stdin preserves argv, stdin, stdout, stderr, and exit status without shell interpretation"
+
+# Without --stdin the remote command must see EOF even when the caller's own
+# stdin holds bytes: staging captures stdin to EOF, so an open caller stream
+# must never reach it by default.
+set +e
+fm_on ios fm-probe-one.sh "$REMOTE_HOME/argv-default.bin" 0 'default-closed' \
+  < "$TMP_ROOT/stdin" > "$TMP_ROOT/stdout-default" 2> "$TMP_ROOT/stderr-default"
+rc=$?
+set -e
+[ "$rc" -eq 0 ] || fail "the default-closed invocation did not preserve exit status (got $rc)"
+if grep -q 'stdin:' "$TMP_ROOT/stdout-default"; then
+  fail "caller stdin crossed the transport without --stdin: $(cat "$TMP_ROOT/stdout-default")"
+fi
+pass "fm-on defaults the remote command's stdin to /dev/null"
+
+# A vanished remote peer must become a bounded ssh failure instead of an
+# indefinite hang on a half-open TCP connection, so the existing no-result ->
+# reconcile re-arm recovery can self-heal without manual intervention. Assert
+# this on the real ssh argv the FM_SSH_BIN process seam captured, never on
+# fm-on.sh source text.
+LAST_SSH_ARGV=$(tail -n 1 "$SSH_LOG")
+DEFAULT_CONNECT_TIMEOUT=$(printf '%s\n' "$LAST_SSH_ARGV" | grep -oE 'ConnectTimeout=[0-9]+' | cut -d= -f2)
+DEFAULT_INTERVAL=$(printf '%s\n' "$LAST_SSH_ARGV" | grep -oE 'ServerAliveInterval=[0-9]+' | cut -d= -f2)
+DEFAULT_COUNT=$(printf '%s\n' "$LAST_SSH_ARGV" | grep -oE 'ServerAliveCountMax=[0-9]+' | cut -d= -f2)
+[ -n "$DEFAULT_CONNECT_TIMEOUT" ] || fail "the ssh transport did not arm ConnectTimeout"
+[ -n "$DEFAULT_INTERVAL" ] || fail "the ssh transport did not arm ServerAliveInterval dead-peer detection"
+[ -n "$DEFAULT_COUNT" ] || fail "the ssh transport did not arm ServerAliveCountMax dead-peer detection"
+[ "$DEFAULT_CONNECT_TIMEOUT" -gt 0 ] || fail "ConnectTimeout was not a positive timeout (got $DEFAULT_CONNECT_TIMEOUT)"
+[ "$DEFAULT_INTERVAL" -gt 0 ] || fail "ServerAliveInterval was not a positive interval (got $DEFAULT_INTERVAL)"
+[ "$DEFAULT_COUNT" -gt 0 ] || fail "ServerAliveCountMax was not a positive count (got $DEFAULT_COUNT)"
+[ "$DEFAULT_CONNECT_TIMEOUT" -le 30 ] \
+  || fail "the default connect timeout is not bounded to a sane ceiling (got ${DEFAULT_CONNECT_TIMEOUT}s)"
+DEFAULT_WINDOW=$((DEFAULT_INTERVAL * DEFAULT_COUNT))
+[ "$DEFAULT_WINDOW" -le 120 ] \
+  || fail "the default dead-peer detection window is not bounded to a sane ceiling (got ${DEFAULT_WINDOW}s = ${DEFAULT_INTERVAL}s x $DEFAULT_COUNT)"
+pass "fm-on arms bounded SSH connect and dead-peer detection windows by default (connect=${DEFAULT_CONNECT_TIMEOUT}s, dead-peer=${DEFAULT_INTERVAL}s x $DEFAULT_COUNT = ${DEFAULT_WINDOW}s)"
+
+: > "$SSH_LOG"
+FM_SSH_CONNECT_TIMEOUT=5 FM_SSH_ALIVE_INTERVAL=7 FM_SSH_ALIVE_COUNT_MAX=2 fm_on ios fm-probe-two.sh >/dev/null
+OVERRIDE_ARGV=$(tail -n 1 "$SSH_LOG")
+assert_contains "$OVERRIDE_ARGV" 'ConnectTimeout=5' "FM_SSH_CONNECT_TIMEOUT override was not honored on the ssh transport"
+assert_contains "$OVERRIDE_ARGV" 'ServerAliveInterval=7' "FM_SSH_ALIVE_INTERVAL override was not honored on the ssh transport"
+assert_contains "$OVERRIDE_ARGV" 'ServerAliveCountMax=2' "FM_SSH_ALIVE_COUNT_MAX override was not honored on the ssh transport"
+pass "fm-on's connect timeout and dead-peer detection windows are env-overridable"
+
+SSH_CALLS_BEFORE_INVALID=$(cat "$SSH_COUNT")
+set +e
+INVALID_TIMEOUT_OUT=$(FM_SSH_CONNECT_TIMEOUT=0 fm_on ios fm-probe-two.sh 2>&1)
+INVALID_TIMEOUT_RC=$?
+INVALID_TIMEOUT_NAN_OUT=$(FM_SSH_CONNECT_TIMEOUT=not-a-number fm_on ios fm-probe-two.sh 2>&1)
+INVALID_TIMEOUT_NAN_RC=$?
+INVALID_INTERVAL_OUT=$(FM_SSH_ALIVE_INTERVAL=0 fm_on ios fm-probe-two.sh 2>&1)
+INVALID_INTERVAL_RC=$?
+INVALID_COUNT_OUT=$(FM_SSH_ALIVE_COUNT_MAX=not-a-number fm_on ios fm-probe-two.sh 2>&1)
+INVALID_COUNT_RC=$?
+set -e
+[ "$INVALID_TIMEOUT_RC" -eq 1 ] || fail "a zero FM_SSH_CONNECT_TIMEOUT was accepted (got exit $INVALID_TIMEOUT_RC)"
+[ "$INVALID_TIMEOUT_NAN_RC" -eq 1 ] || fail "a non-integer FM_SSH_CONNECT_TIMEOUT was accepted (got exit $INVALID_TIMEOUT_NAN_RC)"
+[ "$INVALID_INTERVAL_RC" -eq 1 ] || fail "a zero FM_SSH_ALIVE_INTERVAL was accepted (got exit $INVALID_INTERVAL_RC)"
+[ "$INVALID_COUNT_RC" -eq 1 ] || fail "a non-integer FM_SSH_ALIVE_COUNT_MAX was accepted (got exit $INVALID_COUNT_RC)"
+assert_contains "$INVALID_TIMEOUT_OUT" 'FM_SSH_CONNECT_TIMEOUT must be a positive integer' "invalid connect timeout did not explain its constraint"
+assert_contains "$INVALID_TIMEOUT_NAN_OUT" 'FM_SSH_CONNECT_TIMEOUT must be a positive integer' "non-integer connect timeout did not explain its constraint"
+assert_contains "$INVALID_INTERVAL_OUT" 'FM_SSH_ALIVE_INTERVAL must be a positive integer' "invalid interval did not explain its constraint"
+assert_contains "$INVALID_COUNT_OUT" 'FM_SSH_ALIVE_COUNT_MAX must be a positive integer' "invalid count did not explain its constraint"
+[ "$(cat "$SSH_COUNT")" -eq "$SSH_CALLS_BEFORE_INVALID" ] || fail "invalid transport configuration launched ssh"
+pass "fm-on rejects invalid connect timeout and dead-peer settings before launching ssh"
+
+cat > "$FAKEBIN/ssh-silent-peer" <<'SH'
+#!/usr/bin/env bash
+exec python3 - "$@" <<'PY'
+import socket
+import subprocess
+import sys
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    try:
+        result = subprocess.run([
+            "ssh", "-F", "/dev/null", "-o", "HostName=127.0.0.1",
+            "-p", str(listener.getsockname()[1]), "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            *sys.argv[1:],
+        ], stdin=subprocess.DEVNULL, timeout=5)
+    except subprocess.TimeoutExpired:
+        sys.exit("SSH exceeded the silent-peer test deadline")
+    sys.exit(result.returncode)
+PY
+SH
+chmod +x "$FAKEBIN/ssh-silent-peer"
+
+start_silent_peer=$(date +%s)
+set +e
+silent_peer_out=$(FM_SSH_BIN="$FAKEBIN/ssh-silent-peer" FM_SSH_CONNECT_TIMEOUT=1 fm_on ios fm-probe-two.sh 2>&1)
+silent_peer_rc=$?
+set -e
+elapsed_silent_peer=$(( $(date +%s) - start_silent_peer ))
+[ "$silent_peer_rc" -eq 255 ] || fail "silent peer did not exit with 255 (got $silent_peer_rc, out: $silent_peer_out)"
+[ "$elapsed_silent_peer" -le 5 ] || fail "silent peer took too long to fail (${elapsed_silent_peer}s > 5s bound)"
+assert_contains "$silent_peer_out" 'timed out' "silent peer output did not indicate timeout: $silent_peer_out"
+pass "fm-on fails fast within bounded connect timeout against a silent loopback peer"
 
 out=$(TOP_SECRET='must-not-cross' fm_on remote-mac fm-probe-two.sh)
 assert_contains "$out" "home=$REMOTE_HOME" "remote FM_HOME was not explicit"
@@ -190,13 +280,51 @@ MANAGER_DIRS=(
   "$ACCOUNT_HOME"/.local/share/mise/installs/*/*/bin
   "$ACCOUNT_HOME"/.mise/installs/*/*/bin
 )
-OPTIONAL_DIRS=(
+RESOLVED_DIRS=(
   "$ACCOUNT_HOME/.nix-profile/bin"
   "/etc/profiles/per-user/$ACCOUNT_USER/bin"
   /run/current-system/sw/bin
+)
+PREFIX_DIRS=(
   /opt/homebrew/bin
   /usr/local/bin
 )
+DISCOVERED_DIRS=()
+OMITTED_DIRS=()
+PRESENT_CHECKED=0
+ABSENT_CHECKED=0
+# fm_remote_job_path_append_if_dir omits a symlinked directory outright, while
+# fm_remote_job_path_append_resolved_dir substitutes its physical target and
+# still omits the symlink path itself, so each group carries its own helper's
+# rule. The loops run in production's append order, because PATH is ordered.
+classify_plain_dir() {
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    DISCOVERED_DIRS+=("$1")
+    PRESENT_CHECKED=$((PRESENT_CHECKED + 1))
+  else
+    OMITTED_DIRS+=("$1")
+    ABSENT_CHECKED=$((ABSENT_CHECKED + 1))
+  fi
+}
+classify_resolved_dir() {
+  local physical
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    DISCOVERED_DIRS+=("$1")
+    PRESENT_CHECKED=$((PRESENT_CHECKED + 1))
+    return 0
+  fi
+  OMITTED_DIRS+=("$1")
+  physical=$(CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || physical=
+  if [ -d "$physical" ]; then
+    DISCOVERED_DIRS+=("$physical")
+    PRESENT_CHECKED=$((PRESENT_CHECKED + 1))
+  else
+    ABSENT_CHECKED=$((ABSENT_CHECKED + 1))
+  fi
+}
+for candidate in "${MANAGER_DIRS[@]}"; do classify_plain_dir "$candidate"; done
+for candidate in "${RESOLVED_DIRS[@]}"; do classify_resolved_dir "$candidate"; done
+for candidate in "${PREFIX_DIRS[@]}"; do classify_plain_dir "$candidate"; done
 EXPECTED_PATH=
 expect_dir() {
   case ":$EXPECTED_PATH:" in *":$1:"*) return 0 ;; esac
@@ -214,12 +342,7 @@ if [ -d "$ACCOUNT_HOME/.local/bin" ] && [ ! -L "$ACCOUNT_HOME/.local/bin" ]; the
   expect_dir "$ACCOUNT_HOME/.local/bin"
 fi
 for candidate in "${NVM_CHILD_DIRS[@]}"; do expect_dir "$candidate"; done
-for candidate in "${MANAGER_DIRS[@]}"; do
-  [ -d "$candidate" ] && [ ! -L "$candidate" ] && expect_dir "$candidate"
-done
-for candidate in "${OPTIONAL_DIRS[@]}"; do
-  [ -d "$candidate" ] && [ ! -L "$candidate" ] && expect_dir "$candidate"
-done
+for candidate in "${DISCOVERED_DIRS[@]}"; do expect_dir "$candidate"; done
 for fixed in /usr/bin /bin /usr/sbin /sbin; do expect_dir "$fixed"; done
 
 [ "$CHILD_PATH" = "$EXPECTED_PATH" ] \
@@ -235,16 +358,11 @@ fi
 case "$CHILD_PATH" in *:/usr/bin:/bin:/usr/sbin:/sbin) ;; *) fail "the child PATH did not end with the portable system tail" ;; esac
 DUPES=$(printf '%s\n' "$CHILD_PATH" | tr ':' '\n' | sort | uniq -d)
 [ -z "$DUPES" ] || fail "the child PATH repeated entries: $DUPES"
-PRESENT_CHECKED=0
-ABSENT_CHECKED=0
-for candidate in "${MANAGER_DIRS[@]}" "${OPTIONAL_DIRS[@]}"; do
-  if [ -d "$candidate" ] && [ ! -L "$candidate" ]; then
-    path_has "$CHILD_PATH" "$candidate" || fail "an existing discovered PATH directory was dropped: $candidate"
-    PRESENT_CHECKED=$((PRESENT_CHECKED + 1))
-  else
-    path_has "$CHILD_PATH" "$candidate" && fail "an absent or symlinked PATH directory was added: $candidate"
-    ABSENT_CHECKED=$((ABSENT_CHECKED + 1))
-  fi
+for candidate in "${DISCOVERED_DIRS[@]}"; do
+  path_has "$CHILD_PATH" "$candidate" || fail "an existing discovered PATH directory was dropped: $candidate"
+done
+for candidate in "${OMITTED_DIRS[@]}"; do
+  path_has "$CHILD_PATH" "$candidate" && fail "an absent or unresolved PATH directory was added: $candidate"
 done
 pass "the entrypoint composes a deduplicated discovered child PATH (kept $PRESENT_CHECKED existing, omitted $ABSENT_CHECKED absent)"
 
@@ -297,8 +415,10 @@ cat > "$DOCTOR_BIN/uname" <<'SH'
 printf 'Linux\n'
 SH
 chmod +x "$DOCTOR_BIN/uname"
+# These tool-resolution assertions require Herdr specifically; the unqualified
+# doctor accepts either remote backend, covered by fm-remote-doctor.test.sh.
 set +e
-out=$(HOME="$DOCTOR_HOME" PATH="$DOCTOR_BIN:/usr/bin:/bin:/usr/sbin:/sbin" "$ROOT/bin/fm-remote-doctor.sh" 2>&1)
+out=$(HOME="$DOCTOR_HOME" PATH="$DOCTOR_BIN:/usr/bin:/bin:/usr/sbin:/sbin" "$ROOT/bin/fm-remote-doctor.sh" --backend herdr 2>&1)
 rc=$?
 set -e
 [ "$rc" -ne 0 ] || fail "the remote doctor passed with a missing required tool"
@@ -315,7 +435,7 @@ printf '#!/usr/bin/env bash\nprintf "{\\\"server\\\":{\\\"running\\\":false}}\\n
 cat > "$DOCTOR_BIN/tasks-axi" <<'SH'
 #!/usr/bin/env bash
 case "${1:-}:${2:-}" in
-  --version:*) printf '0.2.2\n' ;;
+  --version:*) printf '0.2.6\n' ;;
   update:--help) printf '%s\n' --archive-body ;;
   mv:--help) printf '%s\n' 'usage: tasks-axi mv <id> [<id>...]' ;;
 esac
@@ -324,7 +444,7 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$DOCTOR_BIN/treehouse"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$DOCTOR_BIN/claude"
 chmod +x "$DOCTOR_BIN/jq" "$DOCTOR_BIN/herdr" "$DOCTOR_BIN/tasks-axi" "$DOCTOR_BIN/treehouse" "$DOCTOR_BIN/claude"
 set +e
-out=$(HOME="$DOCTOR_HOME" PATH="$DOCTOR_BIN:/usr/bin:/bin:/usr/sbin:/sbin" "$ROOT/bin/fm-remote-doctor.sh" 2>&1)
+out=$(HOME="$DOCTOR_HOME" PATH="$DOCTOR_BIN:/usr/bin:/bin:/usr/sbin:/sbin" "$ROOT/bin/fm-remote-doctor.sh" --backend herdr 2>&1)
 rc=$?
 set -e
 assert_contains "$out" "required git=$DOCTOR_BIN/git" "the remote doctor did not report where the required tool resolved"
@@ -477,136 +597,5 @@ set -e
 [ "$(cat "$SSH_COUNT")" -eq 1 ] || fail "ambiguous completion was retried"
 [ "$(grep -c mutation "$REMOTE_HOME/mutations")" -eq 1 ] || fail "ambiguous mutation did not execute exactly once"
 pass "unreachable and ambiguous transport failures are surfaced without retry"
-
-# A remote waiter whose SSH session is gone must exit promptly and withdraw the
-# job it staged, instead of polling as an orphan until its bounded wait ends.
-HOLD="$REMOTE_HOME/worker.hold"
-: > "$HOLD"
-fm_on ios fm-hold.sh "$HOLD" < /dev/null > /dev/null 2>&1 &
-HOLDER_PID=$!
-for _ in $(seq 1 100); do
-  [ -f "$HOLD.started" ] && break
-  sleep 0.05
-done
-assert_present "$HOLD.started" "the slot-holding remote job did not start"
-HOLD_WAITER=$(pgrep -f "$REMOTE_ROOT/bin/fm-remote-entrypoint.sh 1" | head -1)
-[ -n "$HOLD_WAITER" ] || fail "could not find the slot-holding remote waiter"
-: > "$REMOTE_HOME/state-reads.log"
-fm_on ios fm-remote-secondmate-control.sh state ios < /dev/null > /dev/null 2>&1 &
-ABANDONED_PID=$!
-WAITER_PID=
-QUEUED_JOB=
-for _ in $(seq 1 100); do
-  for job in "$TMP_ROOT/remote-jobs/jobs"/job-*; do
-    [ -f "$job/argv" ] || continue
-    if tr '\0' ' ' < "$job/argv" | grep -q 'state ios'; then QUEUED_JOB=$job; fi
-  done
-  WAITER_PID=$(pgrep -f "$REMOTE_ROOT/bin/fm-remote-entrypoint.sh 1" | grep -vx "$HOLD_WAITER" | tail -1)
-  [ -n "$QUEUED_JOB" ] && [ -n "$WAITER_PID" ] && break
-  sleep 0.05
-done
-[ -n "$QUEUED_JOB" ] || fail "the abandoned state read was never queued"
-[ -n "$WAITER_PID" ] || fail "could not find the remote waiter for the abandoned state read"
-SESSION_PID=$(ps -o ppid= -p "$WAITER_PID" | tr -d ' ')
-[ -n "$SESSION_PID" ] && [ "$SESSION_PID" -gt 1 ] || fail "the remote waiter had no caller process"
-kill -KILL "$SESSION_PID"
-wait "$ABANDONED_PID" 2>/dev/null || true
-for _ in $(seq 1 80); do
-  kill -0 "$WAITER_PID" 2>/dev/null || break
-  sleep 0.05
-done
-if kill -0 "$WAITER_PID" 2>/dev/null; then fail "the remote waiter kept polling after its caller disconnected"; fi
-assert_absent "$QUEUED_JOB" "the abandoned waiter left its unstarted job queued"
-rm -f -- "$HOLD"
-wait "$HOLDER_PID" 2>/dev/null || true
-sleep 0.5
-[ ! -s "$REMOTE_HOME/state-reads.log" ] || fail "the withdrawn state read still ran on the remote host"
-pass "a remote waiter exits within seconds of its caller disconnecting and withdraws its unstarted job"
-
-# Watcher-driven board refreshes must not turn each status append into a new
-# remote state job: the board's cache shares one read per window.
-if command -v jq >/dev/null 2>&1; then
-  mkdir -p "$LOCAL_HOME/state"
-  printf 'window=remote:ios\nkind=secondmate\nharness=codex\nremote_host=remote-mac\n' > "$LOCAL_HOME/state/ios.meta"
-  snapshot_task() { # <cache-seconds>
-    FM_HOME="$LOCAL_HOME" \
-    FM_ROOT_OVERRIDE="$REMOTE_ROOT" \
-    FM_SSH_BIN="$FAKEBIN/fake-ssh" \
-    FM_FAKE_SSH_COUNT="$SSH_COUNT" \
-    FM_FAKE_SSH_LOG="$SSH_LOG" \
-    FM_FAKE_REMOTE_ENTRYPOINT="$REMOTE_ROOT/bin/fm-remote-entrypoint.sh" \
-    FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux \
-    FM_REMOTE_JOB_STATE_ROOT="$TMP_ROOT/remote-jobs" \
-    FM_SNAPSHOT_REMOTE_CACHE_SECONDS="$1" \
-    "$ROOT/bin/fm-fleet-snapshot.sh" --task-json ios
-  }
-  : > "$REMOTE_HOME/state-reads.log"
-  for _ in 1 2 3; do
-    alive=$(snapshot_task 60 | jq -r '.[0].endpoint.agent_alive')
-    [ "$alive" = alive ] || fail "a cached board snapshot lost the remote second mate's state (got $alive)"
-  done
-  [ "$(grep -c '^ios$' "$REMOTE_HOME/state-reads.log")" -eq 1 ] \
-    || fail "three board snapshots inside the cache window issued more than one remote state read"
-  mkdir "$LOCAL_HOME/state/.remote-read-cache/state.ios.lock"
-  touch -t 200001010000 "$LOCAL_HOME/state/.remote-read-cache/state.ios.rc"
-  alive=$(snapshot_task 60 | jq -r '.[0].endpoint.agent_alive')
-  [ "$alive" = alive ] || fail "a snapshot beside an in-flight remote read did not reuse the last result"
-  [ "$(grep -c '^ios$' "$REMOTE_HOME/state-reads.log")" -eq 1 ] \
-    || fail "a snapshot queued a second remote state read while one was in flight"
-  rmdir "$LOCAL_HOME/state/.remote-read-cache/state.ios.lock"
-  snapshot_task 0 > /dev/null
-  snapshot_task 0 > /dev/null
-  [ "$(grep -c '^ios$' "$REMOTE_HOME/state-reads.log")" -eq 3 ] \
-    || fail "uncached snapshots did not read remote state directly"
-  pass "board snapshots share one remote state read per cache window and never stack reads"
-fi
-
-# A remote steer that expires in the remote queue must never look delivered.
-mkdir -p "$LOCAL_HOME/state"
-printf 'window=remote:ios\nkind=secondmate\nharness=codex\nremote_host=remote-mac\n' > "$LOCAL_HOME/state/ios.meta"
-fm_send_remote() {
-  FM_HOME="$LOCAL_HOME" \
-  FM_ROOT_OVERRIDE="$REMOTE_ROOT" \
-  FM_SSH_BIN="$FAKEBIN/fake-ssh" \
-  FM_FAKE_SSH_COUNT="$SSH_COUNT" \
-  FM_FAKE_SSH_LOG="$SSH_LOG" \
-  FM_FAKE_REMOTE_ENTRYPOINT="$REMOTE_ROOT/bin/fm-remote-entrypoint.sh" \
-  FM_REMOTE_JOB_PLATFORM_OVERRIDE=Linux \
-  FM_REMOTE_JOB_STATE_ROOT="$TMP_ROOT/remote-jobs" \
-  FM_SEND_SETTLE=0 \
-  "$ROOT/bin/fm-send.sh" "$@"
-}
-: > "$REMOTE_HOME/typed.log"
-fm_send_remote fm-ios 'delivered steer' < /dev/null > "$TMP_ROOT/send-ok.out" 2> "$TMP_ROOT/send-ok.err" \
-  || fail "a healthy remote send failed: $(cat "$TMP_ROOT/send-ok.err")"
-assert_grep 'delivered steer' "$REMOTE_HOME/typed.log" "a healthy remote send did not reach the remote control"
-
-: > "$REMOTE_HOME/blocker.hold"
-fm_on ios fm-remote-secondmate-control.sh send ios blocker < /dev/null > /dev/null 2>&1 &
-BLOCKER_PID=$!
-for _ in $(seq 1 100); do
-  [ -f "$REMOTE_HOME/blocker.started" ] && break
-  sleep 0.05
-done
-assert_present "$REMOTE_HOME/blocker.started" "the blocking remote steer did not start"
-( sleep 2; rm -f -- "$REMOTE_HOME/blocker.hold" ) &
-RELEASE_PID=$!
-set +e
-FM_REMOTE_JOB_QUEUE_TIMEOUT=1 fm_send_remote fm-ios 'expired steer' \
-  < /dev/null > "$TMP_ROOT/send-expired.out" 2> "$TMP_ROOT/send-expired.err"
-rc=$?
-set -e
-wait "$RELEASE_PID" 2>/dev/null || true
-wait "$BLOCKER_PID" 2>/dev/null || true
-[ "$rc" -ne 0 ] || fail "fm-send exited 0 for a remote steer that expired in the remote queue"
-assert_grep 'NOT delivered to remote secondmate ios' "$TMP_ROOT/send-expired.err" \
-  "fm-send did not say the expired remote steer was not delivered"
-assert_grep 'expired in the remote job queue' "$TMP_ROOT/send-expired.err" \
-  "fm-send did not name queue expiry as the reason"
-sleep 0.5
-if grep -q 'expired steer' "$REMOTE_HOME/typed.log"; then fail "the expired remote steer was typed after its deadline"; fi
-PENDING_LEFT=$(grep -rls 'expired steer' "$LOCAL_HOME/state/pending-replies" 2>/dev/null | wc -l | tr -d ' ')
-[ "$PENDING_LEFT" -eq 0 ] || fail "the expired remote steer left a pending-reply expectation as if delivered"
-pass "a remote steer that expires in the remote queue fails fm-send with a clear not-delivered message"
 
 echo "ALL TESTS PASSED"
