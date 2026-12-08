@@ -290,6 +290,37 @@ SH
   pass "checkpoint preserves watcher environment for registered custom checks"
 }
 
+# A check that fires on every sweep must not starve the checks after it: the
+# due sweep runs every registered check, queues each result, then wakes once.
+test_due_sweep_runs_every_registered_check() {
+  local home out err status drained id
+  home=$(make_home check-sweep)
+  out="$home/out.txt"
+  err="$home/err.txt"
+  for id in a-chatty b-later c-silent; do
+    cat > "$home/state/$id.check.sh" <<SH
+#!/usr/bin/env bash
+printf '%s\n' '$id' >> "\$FM_HOME/ran"
+[ '$id' = c-silent ] || printf '%s\n' '$id-ready'
+SH
+    chmod 0700 "$home/state/$id.check.sh"
+    FM_HOME="$home" "$ROOT/bin/fm-check-register.sh" "$id" >/dev/null \
+      || fail "could not register sweep check $id"
+  done
+  status=0
+  FM_HOME="$home" FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=1 "$CHECKPOINT" --seconds 5 >"$out" 2>"$err" || status=$?
+  expect_code 0 "$status" "check sweep checkpoint exit"
+  [ "$(cat "$home/ran" 2>/dev/null)" = "$(printf '%s\n' a-chatty b-later c-silent)" ] \
+    || fail "due sweep did not run every registered check in order: $(cat "$home/ran" 2>/dev/null)"
+  assert_contains "$(cat "$out")" "a-chatty-ready" "the first check's result was not in the wake"
+  assert_contains "$(cat "$out")" "b-later-ready" "a later check was starved by the first check's wake"
+  drained=$(FM_HOME="$home" "$ROOT/bin/fm-wake-drain.sh")
+  assert_contains "$drained" "a-chatty-ready" "the first check's result was not queued durably"
+  assert_contains "$drained" "b-later-ready" "a later check's result was not queued durably"
+  assert_not_contains "$drained" "c-silent" "a silent check queued a wake"
+  pass "a due check sweep runs every registered check and queues each result before one wake"
+}
+
 test_existing_singleton_watcher_is_not_success() {
   local home out err status
   home=$(make_home singleton)
@@ -429,6 +460,7 @@ test_never_announced_recovery_is_announced_once
 test_queue_append_during_checkpoint_still_resurfaces
 test_signal_passes_through_and_exits_zero
 test_registered_check_uses_preserved_watcher_environment
+test_due_sweep_runs_every_registered_check
 test_existing_singleton_watcher_is_not_success
 test_host_checkpoint_bounds_the_park_by_posture
 test_host_checkpoint_passes_a_handback_and_reports_a_stand_down

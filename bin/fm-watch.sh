@@ -4575,8 +4575,13 @@ while :; do
   # keeps producing signals - the slow poll (e.g. merge detection) would then
   # never run until the fleet went quiet. Checks are due only every
   # CHECK_INTERVAL, so most cycles skip this block and fall straight through.
+  # Fork delta: an ordinary check result is queued and the sweep continues, so
+  # one check that fires on every sweep cannot starve the checks after it; the
+  # queued results, rejected checks, and park tick share one wake after the
+  # sweep. One-shot merged and degraded PR poll transitions still wake at once.
   if [ "$(age_of "$STATE/.last-check")" -ge "$CHECK_INTERVAL" ]; then
     rejected_checks=
+    check_wake_reason=
     contribution_check_output=
     # Record each PR a task reported but nobody recorded, so its merge poll
     # below runs in this same sweep (bin/fm-pr-check.sh owns the scan).
@@ -4778,16 +4783,15 @@ EOF
         fi
         pr_poll_control_release || exit 1
         fm_wake_append check "$c" "$reason" || exit 1
-        touch "$STATE/.last-check"
-        wake "$reason"
+        check_wake_reason="${check_wake_reason:+$check_wake_reason; }$reason"
+        continue
       fi
       pr_poll_control_release || exit 1
     done
     if [ -n "$rejected_checks" ]; then
       reason="check: rejected unauthenticated state checks:$rejected_checks"
       fm_wake_append check unauthenticated-state-checks "$reason" || exit 1
-      touch "$STATE/.last-check"
-      wake "$reason"
+      check_wake_reason="${check_wake_reason:+$check_wake_reason; }$reason"
     fi
     # Parked-on-review lanes, close detection, opt-in automatic parking, and
     # the outcomes of detached park, relaunch, and cleanup actions
@@ -4797,10 +4801,10 @@ EOF
       "$SCRIPT_DIR/fm-park.sh" tick 2>/dev/null) || true
     if [ -n "$park_out" ]; then
       reason="check: park-on-review: $(printf '%s' "$park_out" | paste -sd ';' - | sed 's/;/; /g')"
-      touch "$STATE/.last-check"
-      wake "$reason"
+      check_wake_reason="${check_wake_reason:+$check_wake_reason; }$reason"
     fi
     touch "$STATE/.last-check"
+    [ -z "$check_wake_reason" ] || wake "$check_wake_reason"
     [ -z "$pr_register_reason" ] || wake "$pr_register_reason"
     if [ -n "$contribution_check_output" ]; then
       wake "$contribution_check_output"
