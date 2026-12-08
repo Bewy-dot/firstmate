@@ -38,6 +38,17 @@ This touches only the firstmate repo and its own worktrees, never anything under
 
 ## What it does
 
+0. **Fork delta - sync the fork from upstream first.**
+   This copy of firstmate is the `Bewy-dot/firstmate` fork: its `origin` default branch carries upstream `kunchenguid/firstmate` plus the fork's retained deltas, so following `origin` follows upstream only once that branch has caught up.
+   When `origin` is that fork and this home has no `config/self-update-source`, sync it before running the updater (`gh-axi` has no `api` command):
+   ```sh
+   gh api -X POST repos/Bewy-dot/firstmate/merge-upstream -f branch=main
+   ```
+   A `merge_type` of `fast-forward`, `merge`, or `none` means the fork's `main` is current, and the updater below then fast-forwards from it as usual.
+   A `409` conflict means upstream changed a file a fork delta also changes; skip the sync, still run the updater, and report the conflict to the captain so the merge goes through a reviewed pull request instead of being resolved here.
+   The sync writes only to the fork, never to upstream.
+   A fast-forward-only `config/self-update-source` naming upstream does not fit here, because the fork's own commits leave this repository's `main` diverged from upstream.
+
 1. **Run the updater:**
    ```sh
    bin/fm-update.sh
